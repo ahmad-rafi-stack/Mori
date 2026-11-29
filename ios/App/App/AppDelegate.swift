@@ -102,11 +102,11 @@ final class MoriBridgeManager: NSObject, WKScriptMessageHandler {
 
         func executeSave() {
             PHPhotoLibrary.shared().performChanges({
-                if isVideo {
-                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileUrl)
-                } else {
-                    PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: fileUrl)
-                }
+                let request = PHAssetCreationRequest.forAsset()
+                let options = PHAssetResourceCreationOptions()
+                options.originalFilename = fileUrl.lastPathComponent
+                options.shouldMoveFile = false
+                request.addResource(with: isVideo ? .video : .photo, fileURL: fileUrl, options: options)
             }) { success, error in
                 if success {
                     print("[MoriBridge] Successfully saved \(fileUrl.lastPathComponent) to Camera Roll.")

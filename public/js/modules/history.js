@@ -373,11 +373,39 @@ export function toggleFavorite(url) {
 }
 window.toggleMoriFavorite = toggleFavorite;
 
+function normalizeUrlForHistoryMatch(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  const cleaned = cleanUrl(raw.trim());
+  const base = (cleaned || raw.trim())
+    .replace(/^http:\/\//i, "https://")
+    .replace(/\/+$/, "");
+  try {
+    const u = new URL(base);
+    u.hostname = u.hostname.toLowerCase();
+    return u.toString().replace(/\/+$/, "");
+  } catch (_) {
+    return base.toLowerCase();
+  }
+}
+
+export function isHistoryUrlMatch(item, targetUrl) {
+  if (!item || !targetUrl || typeof targetUrl !== "string") return false;
+  const targetNorm = normalizeUrlForHistoryMatch(targetUrl);
+  if (!targetNorm) return false;
+  const itemUrlNorm = normalizeUrlForHistoryMatch(item.url);
+  const itemSourceNorm = normalizeUrlForHistoryMatch(item.sourceUrl);
+  return (
+    (Boolean(itemUrlNorm) && itemUrlNorm === targetNorm) ||
+    (Boolean(itemSourceNorm) && itemSourceNorm === targetNorm) ||
+    (Boolean(item.url) && item.url === targetUrl) ||
+    (Boolean(item.sourceUrl) && item.sourceUrl === targetUrl)
+  );
+}
+
 // Global Event for File Saved (Syncing UI and History)
 window.addEventListener("mori_file_saved", async (e) => {
   if (localStorage.getItem("mori_incognito") === "true") return;
   const { url, path, uri } = e.detail;
-  const target = cleanUrl(url);
   let history = JSON.parse(localStorage.getItem("mori_history") || "[]");
 
   const isVideo = /\.(mp4|webm|mov|mkv|m4v|3gp|flv)(\?|#|$)/i.test(path);
@@ -401,17 +429,10 @@ window.addEventListener("mori_file_saved", async (e) => {
     e.detail.title || (path ? path.split("/").pop() : "") || "Downloaded Media";
 
   let matched = false;
-  history = history.map((item, index) => {
-    const itemClean = cleanUrl(item.url);
-    const sourceClean = item.sourceUrl ? cleanUrl(item.sourceUrl) : "";
+  history = history.map((item) => {
     const isUrlMatch =
-      (itemClean && itemClean === target) ||
-      (sourceClean && sourceClean === target) ||
-      (item.url && item.url === url) ||
-      (item.url && item.url.includes(url)) ||
-      (url && url.includes(item.url)) ||
-      (item.sourceUrl &&
-        (item.sourceUrl.includes(url) || url.includes(item.sourceUrl)));
+      isHistoryUrlMatch(item, url) ||
+      (e.detail.sourceUrl && isHistoryUrlMatch(item, e.detail.sourceUrl));
 
     if (!matched && isUrlMatch) {
       matched = true;

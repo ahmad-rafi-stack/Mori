@@ -88,7 +88,8 @@
   "err-yt-playlist-source":
     "YouTubeプレイリストは'ytmp3.gg'サーバーが必要です。",
   "filename-default": "デフォルト",
-  "filename-title": "タイトルのみ",
+  "filename-title": "キャプション / タイトル (@ユーザー名)",
+  "filename-author-title": "ユーザー名 + キャプション",
   "filename-title-date": "タイトル + 日付",
   "filename-title-platform": "タイトル + プラットフォーム",
   "filename-platform_date_number": "プラットフォーム + 日付 + 番号",
@@ -97,6 +98,7 @@
   "filename-platform_date_time_quality_number": "プラットフォーム + 日付 + 時間 + 画質 + 番号",
   "filename-custom": "カスタムテンプレート",
   "filename-custom-hint": "トークン: {platform}, {date}, {time}, {quality}, {num}, {title}, {author}",
+  "filename-preview-label": "プレビュー:",
   "font-default": "Inter",
   "font-display": "ディスプレイ Bold",
   "font-jakarta": "Plus Jakarta Sans",

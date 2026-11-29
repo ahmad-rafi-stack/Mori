@@ -1,7 +1,23 @@
 // download.js — main download flow (analyze + batch download)
 import { translations, t } from "../i18n/index.js";
 import { convertImagesToPdf } from "../utils/pdfHelper.js";
-import { sanitizeTitle } from "../downloader/filename.js";
+import {
+  sanitizeTitle,
+  generateFileName,
+  detectPlatformFolder,
+  resolveUniqueFileName,
+  releaseReservedFileName,
+} from "../downloader/filename.js";
+
+export function uint8ToBase64(bytes) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  const chunkSize = 0x8000;
+  const parts = [];
+  for (let i = 0; i < arr.length; i += chunkSize) {
+    parts.push(String.fromCharCode.apply(null, arr.subarray(i, i + chunkSize)));
+  }
+  return btoa(parts.join(""));
+}
 import {
   Filesystem,
   showToast,
@@ -116,7 +132,7 @@ async function enforceNetworkGuards() {
   return true;
 }
 
-downloadBtn.addEventListener("click", async () => {
+downloadBtn?.addEventListener("click", async () => {
   if (downloadBtn.classList.contains("is-cancelling")) return;
 
   if (isBatchMode) {
@@ -338,6 +354,7 @@ downloadBtn.addEventListener("click", async () => {
                 downloadsList.some(
                   (d) =>
                     /\b\d{3,4}p\b/i.test(d.type) ||
+                    /^\d{3,4}x\d{3,4}$/i.test(d.type) ||
                     d.isMirror ||
                     /^(hd|sd)$/i.test(d.type),
                 );
@@ -442,6 +459,8 @@ downloadBtn.addEventListener("click", async () => {
                     );
                   } else if (batchPhotoMode === "pdf") {
                     if (photoItems.length > 1) {
+                      let batchPdfFolder = "";
+                      let batchPdfFileName = "";
                       try {
                         const imageUrls = photoItems.map((img) => img.url);
                         const pdfBuffer = await convertImagesToPdf(imageUrls);
@@ -459,50 +478,94 @@ downloadBtn.addEventListener("click", async () => {
                           "PDF",
                           itemAuthor || "",
                         );
-                        const pdfFileName = `${sanitizedTitle}.pdf`;
-                        let savedPdfPath = `Download/Mori/${pdfFileName}`;
-                        let pdfDir = "EXTERNAL_STORAGE";
+                        let pdfFileName = generateFileName(
+                          sanitizedTitle,
+                          "pdf",
+                          item.url,
+                          photoItems[0]?.url,
+                          "PDF",
+                          itemAuthor || "",
+                        );
+                        let pdfSubfolder = (
+                          localStorage.getItem("mori_download_path") ||
+                          "Download/Mori"
+                        ).trim();
+                        if (pdfSubfolder === "Mori") {
+                          pdfSubfolder = "Download/Mori";
+                        }
+                        if (localStorage.getItem("mori_auto_folder") !== "false") {
+                          const platformFolder = detectPlatformFolder(
+                            item.url,
+                            photoItems[0]?.url,
+                          );
+                          pdfSubfolder = `${pdfSubfolder}/${platformFolder}`;
+                        }
+                        const cleanSub = pdfSubfolder.replace(/^\/+/, "");
+                        batchPdfFolder = cleanSub.toLowerCase().startsWith("download")
+                          ? cleanSub
+                          : `Download/${cleanSub}`;
+
+                        let savedPdfPath = `${batchPdfFolder}/${pdfFileName}`;
+                        let savedPdfUri = savedPdfPath;
                         if (
                           window.Capacitor?.isNativePlatform?.() &&
                           Filesystem
                         ) {
-                          const base64Pdf = btoa(
-                            pdfBuffer.reduce(
-                              (acc, byte) => acc + String.fromCharCode(byte),
-                              "",
-                            ),
+                          const directoriesToTry = [
+                            "EXTERNAL_STORAGE",
+                            "DOCUMENTS",
+                            "EXTERNAL",
+                          ];
+                          const uniqueRes = await resolveUniqueFileName(
+                            batchPdfFolder,
+                            pdfFileName,
+                            "pdf",
+                            directoriesToTry,
+                            Filesystem,
+                            null,
                           );
-                          try {
-                            await Filesystem.writeFile({
-                              path: savedPdfPath,
-                              directory: "EXTERNAL_STORAGE",
-                              data: base64Pdf,
-                              recursive: true,
-                            });
-                            pdfDir = "EXTERNAL_STORAGE";
-                          } catch (_) {
-                            await Filesystem.writeFile({
-                              path: savedPdfPath,
-                              directory: "DOCUMENTS",
-                              data: base64Pdf,
-                              recursive: true,
-                            });
-                            pdfDir = "DOCUMENTS";
-                          }
+                          if (uniqueRes.skipped) {
+                            savedPdfPath = uniqueRes.path;
+                          } else {
+                            pdfFileName = uniqueRes.fileName;
+                            batchPdfFileName = pdfFileName;
+                            savedPdfPath = `${batchPdfFolder}/${pdfFileName}`;
 
-                          let scanPdfTarget = savedPdfPath;
-                          try {
-                            const uriObj = await Filesystem.getUri({
-                              path: savedPdfPath,
-                              directory: pdfDir,
-                            });
-                            if (uriObj?.uri) scanPdfTarget = uriObj.uri;
-                          } catch (_) {}
+                            const base64Pdf = uint8ToBase64(pdfBuffer);
+                            let pdfDir = null;
+                            let lastPdfErr = null;
+                            for (const dir of directoriesToTry) {
+                              try {
+                                await Filesystem.writeFile({
+                                  path: savedPdfPath,
+                                  directory: dir,
+                                  data: base64Pdf,
+                                  recursive: true,
+                                });
+                                pdfDir = dir;
+                                break;
+                              } catch (wErr) {
+                                lastPdfErr = wErr;
+                              }
+                            }
+                            if (!pdfDir) {
+                              throw lastPdfErr || new Error("Failed to write batch PDF");
+                            }
 
-                          if (window.MoriMainBridge?.scanMediaFile) {
+                            savedPdfUri = savedPdfPath;
                             try {
-                              window.MoriMainBridge.scanMediaFile(scanPdfTarget);
+                              const uriObj = await Filesystem.getUri({
+                                path: savedPdfPath,
+                                directory: pdfDir,
+                              });
+                              if (uriObj?.uri) savedPdfUri = uriObj.uri;
                             } catch (_) {}
+
+                            if (window.MoriMainBridge?.scanMediaFile) {
+                              try {
+                                window.MoriMainBridge.scanMediaFile(savedPdfUri);
+                              } catch (_) {}
+                            }
                           }
                         } else {
                           const blob = new Blob([pdfBuffer], {
@@ -513,6 +576,7 @@ downloadBtn.addEventListener("click", async () => {
                           a.download = pdfFileName;
                           a.click();
                           savedPdfPath = pdfFileName;
+                          savedPdfUri = pdfFileName;
                           URL.revokeObjectURL(a.href);
                         }
 
@@ -522,7 +586,7 @@ downloadBtn.addEventListener("click", async () => {
                               url: item.url,
                               sourceUrl: item.url,
                               path: savedPdfPath,
-                              uri: savedPdfPath,
+                              uri: savedPdfUri,
                               title: `${sanitizedTitle} (PDF)`,
                               thumbnail: item.data?.result?.thumbnail || null,
                               type: "PDF",
@@ -553,6 +617,10 @@ downloadBtn.addEventListener("click", async () => {
                             false,
                             { headers: dlObj.headers, author: itemAuthor },
                           );
+                        }
+                      } finally {
+                        if (batchPdfFileName) {
+                          releaseReservedFileName(batchPdfFolder, batchPdfFileName);
                         }
                       }
                     } else {
@@ -766,7 +834,11 @@ downloadBtn.addEventListener("click", async () => {
         setTikTokSource(chosen);
         data = await scrapeTikTok(url);
       }
-    } else if (url.includes("instagram.com")) {
+    } else if (
+      url.includes("instagram.com") ||
+      url.includes("instagr.am") ||
+      url.includes("ddinstagram.com")
+    ) {
       if (preferServer === "server1") setInstagramSource("indown");
       else if (preferServer === "server2") setInstagramSource("savevid");
       else setInstagramSource(null);
@@ -861,6 +933,7 @@ downloadBtn.addEventListener("click", async () => {
     } else if (
       url.includes("twitter.com") ||
       /(?:^|[/.])x\.com(?:[/?#:]|$)/i.test(url) ||
+      /(?:^|[/.])t\.co(?:[/?#:]|$)/i.test(url) ||
       url.includes("fixupx.com") ||
       url.includes("fxtwitter.com") ||
       url.includes("vxtwitter.com")
@@ -946,7 +1019,11 @@ downloadBtn.addEventListener("click", async () => {
       data = await scrapePinterest(url);
     } else if (url.includes("music.apple.com")) {
       data = await scrapeAppleMusic(url);
-    } else if (url.includes("facebook.com") || url.includes("fb.watch")) {
+    } else if (
+      url.includes("facebook.com") ||
+      url.includes("fb.watch") ||
+      url.includes("fb.com")
+    ) {
       data = await scrapeFacebook(url);
     } else if (
       url.includes("xiaohongshu.com") ||
@@ -968,7 +1045,7 @@ downloadBtn.addEventListener("click", async () => {
       data = await scrapeThreads(url);
     } else if (url.includes("bandcamp.com")) {
       data = await scrapeBandcamp(url);
-    } else if (url.includes("pixiv.net")) {
+    } else if (url.includes("pixiv.net") || url.includes("pixiv.me")) {
       data = await scrapePixiv(url);
     } else if (url.includes("reddit.com") || url.includes("redd.it")) {
       data = await scrapeReddit(url);
