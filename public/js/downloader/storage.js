@@ -156,6 +156,21 @@ export async function probeContentLength(url, headers = {}) {
   return 0;
 }
 
+export function resolveMaxDownloadAttempts() {
+  let isAutoRetry = true;
+  let rawMaxRetry = "3";
+  try {
+    if (typeof localStorage !== "undefined") {
+      isAutoRetry = localStorage.getItem("mori_auto_retry") !== "false";
+      rawMaxRetry = localStorage.getItem("mori_max_retry") || "3";
+    }
+  } catch (_) {}
+  if (!isAutoRetry) return 1;
+  const parsed = parseInt(rawMaxRetry, 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return 3;
+  return Math.min(10, parsed);
+}
+
 /**
  * Executes file download using Capacitor Filesystem or CapacitorHttp fallback
  */
@@ -173,12 +188,7 @@ export async function saveToStorage({
   let successfulDir = "EXTERNAL_STORAGE";
   let attempts = 0;
 
-  const isAutoRetry = localStorage.getItem("mori_auto_retry") !== "false";
-  const customMaxRetry = parseInt(
-    localStorage.getItem("mori_max_retry") || "3",
-    10,
-  );
-  const maxAttempts = isAutoRetry ? customMaxRetry : 1;
+  const maxAttempts = resolveMaxDownloadAttempts();
 
   // 1. Mobile / Capacitor Filesystem Download
   const tempFileName = `${fileName}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.tmp`;
@@ -186,6 +196,14 @@ export async function saveToStorage({
   if (!savedFile && Filesystem) {
     for (const dir of directoriesToTry) {
       if (savedFile) break;
+      // Lazily ensure target directory exists only on the storage root currently being attempted
+      await Filesystem.mkdir({
+        path: fullPath,
+        directory: dir,
+        recursive: true,
+      }).catch((e) => {
+        console.warn(`Mkdir on ${dir} failed or exists:`, e);
+      });
       attempts = 0;
       while (attempts < maxAttempts && !savedFile) {
         if (checkCancelled()) {

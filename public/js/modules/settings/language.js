@@ -23,6 +23,19 @@ import {
   applyUiCorner,
 } from "./appearance.js";
 import { updateDlStatsDisplay } from "./storage.js";
+import { previewFileName } from "../../downloader/filename.js";
+
+export function updateFilenamePreview() {
+  const previewEl = document.getElementById("filenamePreviewText");
+  if (!previewEl) return;
+  const currentTemplate = localStorage.getItem("mori_filename") || "title";
+  const customInput = document.getElementById("customFilenameInput");
+  const customVal =
+    customInput && typeof customInput.value === "string" && customInput.value.trim()
+      ? customInput.value.trim()
+      : localStorage.getItem("mori_filename_custom") || "";
+  previewEl.textContent = previewFileName(currentTemplate, customVal);
+}
 
 /**
  * Custom Select Dropdown Engine
@@ -147,6 +160,7 @@ export function setupCustomSelect(selectId, storageKey, textId, menuId) {
         } else {
           customFilenameBox?.classList.add("hidden");
         }
+        updateFilenamePreview();
       }
 
       const labelText =
@@ -178,6 +192,7 @@ export function updateCustomSelectsUI() {
       customFilenameBox.classList.add("hidden");
     }
   }
+  updateFilenamePreview();
 
   const currentUA = localStorage.getItem("mori_user_agent") || "default";
   const userAgentText = document.getElementById("userAgentText");
@@ -430,6 +445,7 @@ export function initLanguageAndNavigation() {
       const val = e.target.value.trim();
       localStorage.setItem("mori_filename_custom", val);
       syncSettingToNative("mori_filename_custom", val);
+      updateFilenamePreview();
     });
   }
 

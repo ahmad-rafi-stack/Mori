@@ -141,11 +141,22 @@ export function getCleanDirectoryPath(item, rawFile, itemType) {
 }
 
 let modalCurrentSlide = 0;
+let modalEventAbortController = null;
+
+export function cleanupModalListeners() {
+  if (modalEventAbortController) {
+    modalEventAbortController.abort();
+    modalEventAbortController = null;
+  }
+}
 
 export async function showModal(item, onRedownload) {
   try {
     if (!item) return;
     window._moriIsModalOpen = true;
+    cleanupModalListeners();
+    modalEventAbortController = new AbortController();
+    const modalSignal = modalEventAbortController.signal;
 
     const modalTitle = document.getElementById("modalTitle");
     const modalUrl = document.getElementById("modalUrl");
@@ -558,16 +569,16 @@ export async function showModal(item, onRedownload) {
             }
           }
         },
-        true,
+        { capture: true, signal: modalSignal },
       );
-      slidesWrapper.addEventListener("mori_media_load_error", showMissingStatus);
-      slidesWrapper.addEventListener("mori_media_loaded", clearMissingStatus);
-      slidesWrapper.addEventListener("loadeddata", clearMissingStatus, true);
-      slidesWrapper.addEventListener("loadedmetadata", clearMissingStatus, true);
-      slidesWrapper.addEventListener("canplay", clearMissingStatus, true);
-      slidesWrapper.addEventListener("canplaythrough", clearMissingStatus, true);
-      slidesWrapper.addEventListener("playing", clearMissingStatus, true);
-      slidesWrapper.addEventListener("load", clearMissingStatus, true);
+      slidesWrapper.addEventListener("mori_media_load_error", showMissingStatus, { signal: modalSignal });
+      slidesWrapper.addEventListener("mori_media_loaded", clearMissingStatus, { signal: modalSignal });
+      slidesWrapper.addEventListener("loadeddata", clearMissingStatus, { capture: true, signal: modalSignal });
+      slidesWrapper.addEventListener("loadedmetadata", clearMissingStatus, { capture: true, signal: modalSignal });
+      slidesWrapper.addEventListener("canplay", clearMissingStatus, { capture: true, signal: modalSignal });
+      slidesWrapper.addEventListener("canplaythrough", clearMissingStatus, { capture: true, signal: modalSignal });
+      slidesWrapper.addEventListener("playing", clearMissingStatus, { capture: true, signal: modalSignal });
+      slidesWrapper.addEventListener("load", clearMissingStatus, { capture: true, signal: modalSignal });
     }
 
     requestAnimationFrame(() => {
@@ -621,6 +632,7 @@ export async function showModal(item, onRedownload) {
       };
       window.addEventListener("mori_favorite_toggled", onFavSync, {
         once: true,
+        signal: modalSignal,
       });
     }
 
@@ -635,6 +647,7 @@ export async function showModal(item, onRedownload) {
       redownloadBtn.onclick = (e) => {
         e.stopPropagation();
         window._moriIsModalOpen = false;
+        cleanupModalListeners();
         stopAllMedia(slidesWrapper);
         slidesWrapper.innerHTML = "";
         modalOverlay.classList.add("hidden");

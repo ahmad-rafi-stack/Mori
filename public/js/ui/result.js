@@ -24,7 +24,13 @@ import { startNativeDownload } from "./nativeDownload.js";
 import { downloadBubble } from "./downloadBubble.js";
 import { escapeHtml } from "../ui.js";
 import { ensurePdfLib } from "../utils/pdfHelper.js";
-import { sanitizeTitle } from "../downloader/filename.js";
+import {
+  sanitizeTitle,
+  generateFileName,
+  detectPlatformFolder,
+  resolveUniqueFileName,
+  releaseReservedFileName,
+} from "../downloader/filename.js";
 
 export function renderMediaSlides(container, items, resultThumbnail) {
   if (!container) return;
@@ -1427,7 +1433,14 @@ export async function exportGalleryToPdf(
     const pdfBytes = await pdfDoc.save();
 
     const cleanPdfTitle = sanitizeTitle(title || "Gallery", "PDF", author);
-    const fileName = `${cleanPdfTitle}.pdf`;
+    let fileName = generateFileName(
+      cleanPdfTitle,
+      "pdf",
+      sourceUrl,
+      items[0]?.url,
+      "PDF",
+      author,
+    );
 
     // Dynamic folder structure for PDF exports
     let pdfSubfolder = (
@@ -1437,73 +1450,7 @@ export async function exportGalleryToPdf(
       pdfSubfolder = "Download/Mori";
     }
     if (localStorage.getItem("mori_auto_folder") !== "false") {
-      const firstUrl = (items[0]?.url || "").toLowerCase();
-      let platformFolder = "Other";
-      if (
-        firstUrl.includes("pixiv") ||
-        firstUrl.includes("pximg") ||
-        firstUrl.includes("pixiv.me")
-      )
-        platformFolder = "Pixiv";
-      else if (
-        firstUrl.includes("instagram") ||
-        firstUrl.includes("instagr.am")
-      )
-        platformFolder = "Instagram";
-      else if (firstUrl.includes("pinterest") || firstUrl.includes("pin.it"))
-        platformFolder = "Pinterest";
-      else if (
-        firstUrl.includes("rednote") ||
-        firstUrl.includes("xiaohongshu") ||
-        firstUrl.includes("xhslink")
-      )
-        platformFolder = "RedNote";
-      else if (
-        firstUrl.includes("tiktok") ||
-        firstUrl.includes("douyin") ||
-        firstUrl.includes("iesdouyin")
-      )
-        platformFolder = "TikTok";
-      else if (
-        firstUrl.includes("twitter") ||
-        /(?:^|[/.])x\.com(?:[/?#:]|$)/i.test(firstUrl) ||
-        /(?:^|[/.])t\.co(?:[/?#:]|$)/i.test(firstUrl) ||
-        firstUrl.includes("fxtwitter.com") ||
-        firstUrl.includes("vxtwitter.com") ||
-        firstUrl.includes("fixupx.com") ||
-        firstUrl.includes("twimg.com")
-      )
-        platformFolder = "Twitter";
-      else if (
-        firstUrl.includes("facebook") ||
-        firstUrl.includes("fb.watch") ||
-        firstUrl.includes("fb.com")
-      )
-        platformFolder = "Facebook";
-      else if (
-        firstUrl.includes("threads.net") ||
-        firstUrl.includes("threads.com")
-      )
-        platformFolder = "Threads";
-      else if (
-        firstUrl.includes("bilibili") ||
-        firstUrl.includes("b23.tv") ||
-        firstUrl.includes("bili.im")
-      )
-        platformFolder = "Bilibili";
-      else if (firstUrl.includes("reddit") || firstUrl.includes("redd.it"))
-        platformFolder = "Reddit";
-      else if (
-        firstUrl.includes("terabox") ||
-        firstUrl.includes("1024tera") ||
-        firstUrl.includes("nephobox") ||
-        firstUrl.includes("4funbox") ||
-        firstUrl.includes("mirrobox") ||
-        firstUrl.includes("momerybox") ||
-        firstUrl.includes("tibibox")
-      )
-        platformFolder = "TeraBox";
-
+      const platformFolder = detectPlatformFolder(sourceUrl, items[0]?.url);
       pdfSubfolder = `${pdfSubfolder}/${platformFolder}`;
     }
 
@@ -1512,61 +1459,104 @@ export async function exportGalleryToPdf(
     const targetFolder = cleanSub.toLowerCase().startsWith("download")
       ? cleanSub
       : `Download/${cleanSub}`;
-    const targetPdfPath = `${targetFolder}/${fileName}`;
 
-    if (window.Capacitor?.isNativePlatform?.()) {
+    if (window.Capacitor?.isNativePlatform?.() && Filesystem) {
+      const directoriesToTry = ["EXTERNAL_STORAGE", "DOCUMENTS", "EXTERNAL"];
+      const uniqueRes = await resolveUniqueFileName(
+        targetFolder,
+        fileName,
+        "pdf",
+        directoriesToTry,
+        Filesystem,
+        null,
+      );
+      if (uniqueRes.skipped) {
+        showToast(translations[currentLang]["pdf-toast-saved"]);
+        downloadBubble.completeDownload(
+          pdfDlId,
+          translations[currentLang]["status-saved"] || "Saved",
+        );
+        return;
+      }
+      fileName = uniqueRes.fileName;
+      const targetPdfPath = `${targetFolder}/${fileName}`;
+
       const blob = new Blob([pdfBytes], { type: "application/pdf" });
       const reader = new FileReader();
       reader.onloadend = async () => {
-        const base64 = reader.result.split(",")[1];
         try {
-          await Filesystem.writeFile({
-            path: targetPdfPath,
-            data: base64,
-            directory: "EXTERNAL_STORAGE",
-            recursive: true,
-          });
-          showToast(translations[currentLang]["pdf-toast-saved"]);
-          downloadBubble.completeDownload(
-            pdfDlId,
-            translations[currentLang]["status-saved"] || "Saved",
-          );
-
-          const itemUrl =
-            sourceUrl ||
-            `mori-tool://pdf-gallery/${Date.now()}/${encodeURIComponent(fileName)}`;
-          window.dispatchEvent(
-            new CustomEvent("mori_file_saved", {
-              detail: {
-                url: itemUrl,
-                sourceUrl: itemUrl,
-                path: targetPdfPath,
-                uri: targetPdfPath,
-                title: `${(title || "Gallery").replace(/[^\w\s]/gi, "").trim()} (PDF)`,
-                thumbnail: thumbnail || null,
-                type: "PDF",
-              },
-            }),
-          );
-
-          if (window.MoriMainBridge?.showCompleteNotification) {
+          const base64 = reader.result.split(",")[1];
+          let savedDir = null;
+          let lastErr = null;
+          for (const dir of directoriesToTry) {
             try {
-              window.MoriMainBridge.showCompleteNotification(
-                "PDF Gallery Complete ✓",
-                targetPdfPath,
-              );
-            } catch (e) {}
+              await Filesystem.writeFile({
+                path: targetPdfPath,
+                data: base64,
+                directory: dir,
+                recursive: true,
+              });
+              savedDir = dir;
+              break;
+            } catch (fsErr) {
+              lastErr = fsErr;
+            }
           }
-        } catch (fsErr) {
-          console.error("FS Error:", fsErr);
-          showToast(translations[currentLang]["toast-storage-error"]);
-          downloadBubble.failDownload(
-            pdfDlId,
-            fsErr?.message || "Storage error",
-          );
+          if (savedDir) {
+            showToast(translations[currentLang]["pdf-toast-saved"]);
+            downloadBubble.completeDownload(
+              pdfDlId,
+              translations[currentLang]["status-saved"] || "Saved",
+            );
+
+            let savedUri = targetPdfPath;
+            try {
+              const uriObj = await Filesystem.getUri({
+                path: targetPdfPath,
+                directory: savedDir,
+              });
+              if (uriObj?.uri) savedUri = uriObj.uri;
+            } catch (_) {}
+
+            const itemUrl =
+              sourceUrl ||
+              `mori-tool://pdf-gallery/${Date.now()}/${encodeURIComponent(fileName)}`;
+            window.dispatchEvent(
+              new CustomEvent("mori_file_saved", {
+                detail: {
+                  url: itemUrl,
+                  sourceUrl: itemUrl,
+                  path: targetPdfPath,
+                  uri: savedUri,
+                  title: `${(title || "Gallery").replace(/[^\w\s]/gi, "").trim()} (PDF)`,
+                  thumbnail: thumbnail || null,
+                  type: "PDF",
+                },
+              }),
+            );
+
+            if (window.MoriMainBridge?.showCompleteNotification) {
+              try {
+                window.MoriMainBridge.showCompleteNotification(
+                  "PDF Gallery Complete ✓",
+                  targetPdfPath,
+                );
+              } catch (e) {}
+            }
+          } else {
+            console.error("FS Error:", lastErr);
+            showToast(translations[currentLang]["toast-storage-error"]);
+            downloadBubble.failDownload(
+              pdfDlId,
+              lastErr?.message || "Storage error",
+            );
+          }
+        } finally {
+          releaseReservedFileName(targetFolder, fileName);
         }
       };
       reader.onerror = () => {
+        releaseReservedFileName(targetFolder, fileName);
         showToast(translations[currentLang]["toast-memory-error"]);
         downloadBubble.failDownload(pdfDlId, "Memory error");
       };

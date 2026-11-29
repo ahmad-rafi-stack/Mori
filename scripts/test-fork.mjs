@@ -9,13 +9,16 @@ import {
   detectPlatform,
   detectPlatformFolder,
   generateFileName,
+  previewFileName,
+  resolveUniqueFileName,
+  releaseReservedFileName,
 } from "../public/js/downloader/filename.js";
 import {
   HISTORY_FILTER_I18N,
   classifyHistoryRecord,
   filterHistoryItems,
 } from "../public/js/ui/historyFilter.js";
-import { SUPPORTED_LANGS } from "../public/js/i18n/index.js";
+import { SUPPORTED_LANGS, translations } from "../public/js/i18n/index.js";
 
 const root = process.cwd();
 
@@ -301,4 +304,439 @@ test("scrapers/index.js, result.js, share.js, batchManager.js, core.js: FxTwitte
   const coreSrc = fs.readFileSync(path.join(root, "public/js/modules/core.js"), "utf8");
   assert.ok(coreSrc.includes('export const APP_VERSION = "4.6.1";'));
   assert.ok(coreSrc.includes('export const GITHUB_REPO = "ahmad-rafi-stack/Mori";'));
+});
+
+test("filename.js: smart hashtag fallback, Unicode/NFKC, leading dot & duplicate author prevention", () => {
+  // Mixed caption + hashtags: strip hashtags
+  assert.equal(
+    sanitizeTitle("Jalan-jalan ke Bandung #fyp #viral", "1080p", "@traveler"),
+    "Jalan-jalan ke Bandung (@traveler)",
+  );
+  // Hashtag-only caption: keep words without "#" instead of collapsing to Mori_Media
+  assert.equal(
+    sanitizeTitle("#fyp #lucu #bandung", "720p", "@creator_id"),
+    "fyp lucu bandung (@creator_id)",
+  );
+  assert.equal(
+    sanitizeTitle("#fyp #viral", "720p", "TikTok User"),
+    "fyp viral",
+  );
+  // Full Unicode + NFKC normalization (Vietnamese, Russian, Arabic, Thai, fancy math font)
+  assert.equal(
+    sanitizeTitle("Hôm nay trời đẹp quá", "720p", "@vn_user"),
+    "Hôm nay trời đẹp quá (@vn_user)",
+  );
+  assert.equal(
+    sanitizeTitle("Привет мир", "720p", "@ru_user"),
+    "Привет мир (@ru_user)",
+  );
+  assert.equal(
+    sanitizeTitle("مرحبا بالعالم", "720p", "@ar_user"),
+    "مرحبا بالعالم (@ar_user)",
+  );
+  assert.equal(
+    sanitizeTitle("สวัสดีครับ", "720p", "@th_user"),
+    "สวัสดีครับ (@th_user)",
+  );
+  assert.equal(
+    sanitizeTitle("✨ 𝓚𝓪𝓲 ✨ Vlog", "720p", "@kai"),
+    "Kai Vlog (@kai)",
+  );
+  // Leading dots stripped to avoid hidden files on iOS/Unix
+  assert.equal(sanitizeTitle("...secret clip", "720p", ""), "secret clip");
+  // Threads-style leading "@author: caption" does not duplicate author
+  assert.equal(
+    sanitizeTitle("@alice: Morning coffee time", "PHOTO", "@alice"),
+    "Morning coffee time (@alice)",
+  );
+  // Long title with trailing "(@author)" beyond maxLen never produces half-cut "(@aut (@author)"
+  const longWithTag = `${"A".repeat(52)} (@longhandle)`;
+  const resLong = sanitizeTitle(longWithTag, "720p", "@longhandle");
+  assert.ok(resLong.endsWith(" (@longhandle)"), `Unexpected: ${resLong}`);
+  assert.equal(
+    (resLong.match(/@longhandle/g) || []).length,
+    1,
+    `Author duplicated in: ${resLong}`,
+  );
+});
+
+test("filename.js: author-title preset and side-effect-free previewFileName", () => {
+  withMockLocalStorage({ mori_filename: "author-title" }, () => {
+    const sanitized = sanitizeTitle("Sunset vibes", "1080p", "@ahmad");
+    const name = generateFileName(
+      sanitized,
+      "mp4",
+      "https://vt.tiktok.com/abc/",
+      "https://cdn.example/v.mp4",
+      "1080p",
+      "@ahmad",
+    );
+    assert.equal(name, "@ahmad - Sunset vibes.mp4");
+  });
+
+  withMockLocalStorage({ mori_counter_tiktok: "7" }, (store) => {
+    const p1 = previewFileName("title", "");
+    assert.equal(p1, "Jalan-jalan ke Bandung (@username).mp4");
+    const p2 = previewFileName("author-title", "");
+    assert.equal(p2, "@username - Jalan-jalan ke Bandung.mp4");
+    const p3 = previewFileName("platform_quality_number", "");
+    assert.equal(p3, "TikTok_1080p_001.mp4");
+    const p4 = previewFileName("custom", "{author}_{title}");
+    assert.equal(p4, "@username_Jalan-jalan ke Bandung.mp4");
+    // Counter must remain untouched by previewFileName
+    assert.equal(store.get("mori_counter_tiktok"), "7");
+  });
+});
+
+test("scrapers/index.js: cross-platform metadata & author enrichment (TikTok, Twitter, Pixiv, IG, Threads, Bandcamp, Reddit)", async () => {
+  const prevDoc = globalThis.document;
+  if (!globalThis.document) {
+    globalThis.document = {
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+    };
+  }
+
+  try {
+    const scrapers = await import("../public/js/scrapers/index.js");
+
+    // Generic title detection
+    assert.equal(scrapers.isGenericTitle("TikTok Content", "tiktok"), true);
+    assert.equal(scrapers.isGenericTitle("Tweet (12345)", "twitter"), true);
+    assert.equal(scrapers.isGenericTitle("Instagram Reel (Cx123)", "instagram"), true);
+    assert.equal(scrapers.isGenericTitle("Jalan-jalan sore", "tiktok"), false);
+
+    // Zero-network URL & title author extraction
+    assert.equal(
+      scrapers.extractAuthorFromUrl("https://artistname.bandcamp.com/track/song", "bandcamp"),
+      "artistname",
+    );
+    assert.equal(
+      scrapers.extractAuthorFromUrl("https://www.bandcamp.com/discover", "bandcamp"),
+      "",
+    );
+    assert.equal(
+      scrapers.extractAuthorFromTitle("@johndoe: Hello Threads!", "threads"),
+      "@johndoe",
+    );
+    assert.equal(
+      scrapers.extractAuthorFromTitle("LoFi Channel - Chill Mix (Playlist)", "youtube"),
+      "LoFi Channel",
+    );
+
+    // TikTok short link enrichment via mocked TikWM response
+    const ttRes = {
+      status: true,
+      result: {
+        title: "TikTok Content",
+        author: "TikTok User",
+        downloads: [{ type: "1080p", url: "https://cdn.example/v.mp4" }],
+        sourceUrl: "https://vt.tiktok.com/ZSTestShort1/",
+      },
+    };
+    await scrapers.enrichScrapeAuthor(ttRes, "https://vt.tiktok.com/ZSTestShort1/", "tiktok", {
+      fetchImpl: async (opts) => {
+        if (opts.url.includes("tikwm.com")) {
+          return {
+            status: 200,
+            data: {
+              code: 0,
+              data: {
+                title: "Liburan seru ke Bali #fyp",
+                author: { unique_id: "bali_vlogger", nickname: "Bali Vlogger" },
+              },
+            },
+          };
+        }
+        return { status: 404, data: "" };
+      },
+    });
+    assert.equal(ttRes.result.author, "@bali_vlogger");
+    assert.equal(ttRes.result.title, "Liburan seru ke Bali #fyp");
+
+    // TikTok fallback to HTML rehydration when TikWM fails
+    const ttHtmlRes = {
+      status: true,
+      result: {
+        title: "TikTok Content",
+        author: "Unknown",
+        downloads: [{ type: "720p", url: "https://cdn.example/v2.mp4" }],
+        sourceUrl: "https://vt.tiktok.com/ZSTestHtml2/",
+      },
+    };
+    await scrapers.enrichScrapeAuthor(ttHtmlRes, "https://vt.tiktok.com/ZSTestHtml2/", "tiktok", {
+      fetchImpl: async (opts) => {
+        if (opts.url.includes("tikwm.com")) throw new Error("rate limited");
+        return {
+          status: 200,
+          url: "https://www.tiktok.com/@/video/999",
+          data: '{"itemStruct":{"desc":"Resep nasi goreng mantap","author":{"uniqueId":"chef_indo"}}}',
+        };
+      },
+    });
+    assert.equal(ttHtmlRes.result.author, "@chef_indo");
+    assert.equal(ttHtmlRes.result.title, "Resep nasi goreng mantap");
+
+    // Pixiv Ajax author enrichment
+    const pxRes = {
+      status: true,
+      result: {
+        title: "Sunset Art",
+        downloads: [{ type: "PHOTO", url: "https://pixiv.re/123456.jpg" }],
+        sourceUrl: "https://www.pixiv.net/en/artworks/123456",
+      },
+    };
+    await scrapers.enrichScrapeAuthor(pxRes, "https://www.pixiv.net/en/artworks/123456", "pixiv", {
+      fetchImpl: async () => ({
+        status: 200,
+        data: { error: false, body: { userName: "sakura_art", illustTitle: "Sunset Art" } },
+      }),
+    });
+    assert.equal(pxRes.result.author, "sakura_art");
+
+    // Instagram embed fallback enrichment
+    const igRes = {
+      status: true,
+      result: {
+        title: "Instagram Reel (AbC123)",
+        downloads: [{ type: "MP4", url: "https://cdn.example/ig.mp4" }],
+        sourceUrl: "https://www.instagram.com/reel/AbC123/",
+      },
+    };
+    await scrapers.enrichScrapeAuthor(igRes, "https://www.instagram.com/reel/AbC123/", "instagram", {
+      fetchImpl: async () => ({
+        status: 200,
+        data: '<span class="UsernameText">ig_creator</span><div class="Caption"><a class="CaptionUsername">ig_creator</a>Sunset in Jakarta!<div class="CaptionComments">',
+      }),
+    });
+    assert.equal(igRes.result.author, "@ig_creator");
+    assert.equal(igRes.result.title, "Sunset in Jakarta!");
+
+    // Twitter t.co short URL resolution & buildFxTwitterPayload caption propagation
+    const expandedTw = await scrapers.resolveTwitterShortUrl("https://t.co/abc123", async () => ({
+      status: 200,
+      url: "https://x.com/elonmusk/status/1585341984679469056",
+      data: "",
+    }));
+    assert.equal(expandedTw, "https://x.com/elonmusk/status/1585341984679469056");
+
+    const fxPayload = scrapers.buildFxTwitterPayload(
+      {
+        text: "Entering Twitter HQ! https://t.co/xyz",
+        author: { name: "Elon Musk", screen_name: "elonmusk" },
+        media: { photos: [{ type: "photo", url: "https://pbs.twimg.com/media/abc.jpg" }] },
+      },
+      expandedTw,
+      "1585341984679469056",
+    );
+    assert.equal(fxPayload.caption, "Entering Twitter HQ!");
+    assert.equal(fxPayload.author, "@elonmusk");
+    assert.equal(fxPayload.response.result.title, "Entering Twitter HQ!");
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+});
+
+test("iOS AppDelegate.swift, PDF export, and all 10 locales include filename improvements", () => {
+  const swiftSrc = fs.readFileSync(
+    path.join(root, "ios/App/App/AppDelegate.swift"),
+    "utf8",
+  );
+  assert.ok(
+    swiftSrc.includes("PHAssetCreationRequest.forAsset()"),
+    "Expected PHAssetCreationRequest in AppDelegate.swift",
+  );
+  assert.ok(
+    swiftSrc.includes("options.originalFilename = fileUrl.lastPathComponent"),
+    "Expected originalFilename preservation in AppDelegate.swift",
+  );
+  assert.ok(
+    swiftSrc.includes("options.shouldMoveFile = false"),
+    "Expected shouldMoveFile = false so Files copy is preserved on iOS",
+  );
+
+  const resultSrc = fs.readFileSync(path.join(root, "public/js/ui/result.js"), "utf8");
+  assert.ok(
+    resultSrc.includes('const directoriesToTry = ["EXTERNAL_STORAGE", "DOCUMENTS", "EXTERNAL"]'),
+    "Expected multi-directory fallback including DOCUMENTS for iOS PDF export",
+  );
+
+  for (const lang of SUPPORTED_LANGS) {
+    assert.ok(
+      translations[lang]?.["filename-author-title"],
+      `Missing filename-author-title in locale '${lang}'`,
+    );
+    assert.ok(
+      translations[lang]?.["filename-preview-label"],
+      `Missing filename-preview-label in locale '${lang}'`,
+    );
+  }
+});
+
+test("filename.js: parallel resolveUniqueFileName prevents filename race conditions", async () => {
+  const mockFs = {
+    stat: async () => {
+      // Simulate async delay so concurrent callers would race without mutex + reservation
+      await new Promise((r) => setTimeout(r, 5));
+      return null;
+    },
+  };
+  const dir = "Download/Mori/TikTok";
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = { getItem: () => "rename", setItem: () => {} };
+  try {
+    const [r1, r2, r3] = await Promise.all([
+      resolveUniqueFileName(dir, "TikTok Content.mp4", "mp4", ["EXTERNAL_STORAGE"], mockFs, null),
+      resolveUniqueFileName(dir, "TikTok Content.mp4", "mp4", ["EXTERNAL_STORAGE"], mockFs, null),
+      resolveUniqueFileName(dir, "TikTok Content.mp4", "mp4", ["EXTERNAL_STORAGE"], mockFs, null),
+    ]);
+    assert.deepEqual(
+      [r1.fileName, r2.fileName, r3.fileName],
+      ["TikTok Content.mp4", "TikTok Content_1.mp4", "TikTok Content_2.mp4"],
+    );
+    releaseReservedFileName(dir, r1.fileName);
+    releaseReservedFileName(dir, r2.fileName);
+    releaseReservedFileName(dir, r3.fileName);
+
+    const r4 = await resolveUniqueFileName(dir, "TikTok Content.mp4", "mp4", ["EXTERNAL_STORAGE"], mockFs, null);
+    assert.equal(r4.fileName, "TikTok Content.mp4");
+    releaseReservedFileName(dir, r4.fileName);
+  } finally {
+    if (prevStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevStorage;
+  }
+});
+
+test("bug fixes: Gallery lock, batchManager youtu.be, resultModal AbortController, storage retry, base64, update XSS/semver, history URL match", async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevStorage = globalThis.localStorage;
+  if (!globalThis.localStorage) {
+    globalThis.localStorage = {
+      getItem: (k) => (k === "mori_auto_update" ? "false" : null),
+      setItem: () => {},
+      removeItem: () => {},
+    };
+  }
+  if (!globalThis.document) {
+    const mkEl = () => ({
+      style: {},
+      classList: { add: () => {}, remove: () => {}, toggle: () => {}, contains: () => false },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      appendChild: () => {},
+      setAttribute: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      dataset: {},
+    });
+    globalThis.document = {
+      readyState: "loading",
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      createElement: mkEl,
+      head: { appendChild: () => {} },
+      body: { appendChild: () => {} },
+      documentElement: { setAttribute: () => {}, lang: "en" },
+    };
+  }
+  if (!globalThis.window) {
+    globalThis.window = {
+      location: { pathname: "/" },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => {},
+      Capacitor: null,
+    };
+  }
+
+  try {
+    // 1. Privacy Lock Gallery re-lock on background
+    const intentsSrc = fs.readFileSync(path.join(root, "public/js/modules/intents.js"), "utf8");
+    assert.ok(intentsSrc.includes("setGalleryUnlocked(false)"), "Expected setGalleryUnlocked(false) on background in intents.js");
+
+    // 2. batchManager.js: youtu.be & scheme-less URLs
+    const { isBatchPlaylistOrAlbumUrl } = await import("../public/js/modules/batchManager.js");
+    assert.equal(isBatchPlaylistOrAlbumUrl("https://youtu.be/dQw4w9WgXcQ"), false);
+    assert.equal(isBatchPlaylistOrAlbumUrl("youtu.be/dQw4w9WgXcQ"), false);
+    assert.equal(isBatchPlaylistOrAlbumUrl("youtube.com/playlist?list=PL123"), true);
+    assert.equal(isBatchPlaylistOrAlbumUrl("https://www.youtube.com/playlist?list=PL123"), true);
+    assert.equal(isBatchPlaylistOrAlbumUrl("https://open.spotify.com/album/abc"), true);
+    assert.equal(isBatchPlaylistOrAlbumUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123"), false);
+
+    // 3. resultModal.js: AbortController listener cleanup
+    const modalSrc = fs.readFileSync(path.join(root, "public/js/ui/resultModal.js"), "utf8");
+    assert.ok(modalSrc.includes("modalEventAbortController = new AbortController()"), "Expected AbortController in showModal");
+    assert.ok(modalSrc.includes("cleanupModalListeners()"), "Expected cleanupModalListeners calls");
+    assert.ok(modalSrc.includes("{ capture: true, signal: modalSignal }"), "Expected AbortSignal passed to capture listeners");
+
+    // 4. storage.js: resolveMaxDownloadAttempts guard & lazy mkdir
+    const { resolveMaxDownloadAttempts } = await import("../public/js/downloader/storage.js");
+    withMockLocalStorage({ mori_auto_retry: "true", mori_max_retry: "0" }, () => {
+      assert.equal(resolveMaxDownloadAttempts(), 3);
+    });
+    withMockLocalStorage({ mori_auto_retry: "true", mori_max_retry: "NaN" }, () => {
+      assert.equal(resolveMaxDownloadAttempts(), 3);
+    });
+    withMockLocalStorage({ mori_auto_retry: "true", mori_max_retry: "-5" }, () => {
+      assert.equal(resolveMaxDownloadAttempts(), 3);
+    });
+    withMockLocalStorage({ mori_auto_retry: "true", mori_max_retry: "5" }, () => {
+      assert.equal(resolveMaxDownloadAttempts(), 5);
+    });
+    withMockLocalStorage({ mori_auto_retry: "false", mori_max_retry: "5" }, () => {
+      assert.equal(resolveMaxDownloadAttempts(), 1);
+    });
+    const nativeDlSrc = fs.readFileSync(path.join(root, "public/js/ui/nativeDownload.js"), "utf8");
+    assert.ok(!nativeDlSrc.includes("Filesystem.mkdir("), "Expected eager 3-dir mkdir removed from nativeDownload.js");
+    assert.ok(nativeDlSrc.includes("releaseReservedFileName(reservedFullPath, reservedFileName)"), "Expected reservation release in nativeDownload.js finally");
+
+    // 5. download.js: chunked uint8ToBase64 matches Buffer.toString('base64') for >64KB buffers
+    const { uint8ToBase64 } = await import("../public/js/modules/download.js");
+    const bigBytes = new Uint8Array(70000);
+    for (let i = 0; i < bigBytes.length; i++) bigBytes[i] = (i * 31) & 0xff;
+    assert.equal(uint8ToBase64(bigBytes), Buffer.from(bigBytes).toString("base64"));
+
+    // 6. update.js: XSS escaping in formatChangelog & semver prerelease comparison
+    const { isNewerVersion, formatChangelog } = await import("../public/js/modules/update.js");
+    assert.equal(isNewerVersion("4.6.2", "4.6.2-beta.1"), true);
+    assert.equal(isNewerVersion("4.6.2-beta.1", "4.6.2"), false);
+    assert.equal(isNewerVersion("4.6.2-beta.2", "4.6.2-beta.1"), true);
+    assert.equal(isNewerVersion("4.6.2-rc.1", "4.6.2-beta.9"), true);
+    assert.equal(isNewerVersion("v4.7.0", "4.6.1"), true);
+    assert.equal(isNewerVersion("4.6.1", "4.6.1"), false);
+
+    const xssHtml = formatChangelog(
+      '- **<script>alert(1)</script>**: <img src=x onerror="alert(2)">',
+      '4.7.0"><svg onload=alert(3)>',
+      "2026-11-28T00:00:00Z",
+    );
+    assert.ok(!xssHtml.includes("<script>"), "Expected <script> escaped in changelog HTML");
+    assert.ok(!xssHtml.includes("<img "), "Expected <img> escaped in changelog HTML");
+    assert.ok(!xssHtml.includes("<svg "), "Expected <svg> escaped in version tag HTML");
+    assert.ok(xssHtml.includes("&lt;script&gt;"), "Expected escaped HTML entities present");
+
+    // 7. history.js: strict normalized URL matching (no substring false positive)
+    const { isHistoryUrlMatch } = await import("../public/js/modules/history.js");
+    const histEntry = {
+      url: "https://x.com/user/status/123",
+      sourceUrl: "https://x.com/user/status/123/",
+    };
+    assert.equal(isHistoryUrlMatch(histEntry, "https://x.com/user/status/123"), true);
+    assert.equal(isHistoryUrlMatch(histEntry, "http://X.COM/user/status/123/?s=20"), true);
+    assert.equal(isHistoryUrlMatch(histEntry, "https://x.com/user/status/1234"), false);
+    assert.equal(isHistoryUrlMatch(histEntry, "https://x.com/user/status/12"), false);
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    if (prevStorage === undefined) delete globalThis.localStorage;
+    else globalThis.localStorage = prevStorage;
+  }
 });

@@ -75,6 +75,29 @@ export function extractBatchUrls(rawText) {
   return validUrls;
 }
 
+export function isBatchPlaylistOrAlbumUrl(url) {
+  if (!url || typeof url !== "string") return false;
+  try {
+    const trimmed = url.trim();
+    const normalized = /^https?:\/\//i.test(trimmed)
+      ? trimmed
+      : `https://${trimmed}`;
+    if (trimmed.includes("youtube.com") || trimmed.includes("youtu.be")) {
+      const parsed = new URL(normalized);
+      return (
+        parsed.hostname.includes("youtube.com") &&
+        parsed.pathname.startsWith("/playlist") &&
+        (parsed.searchParams.has("list") || parsed.pathname !== "/playlist/")
+      );
+    }
+  } catch (_) {}
+  return (
+    url.includes("/playlist/") ||
+    url.includes("/playlist?") ||
+    url.includes("/album/")
+  );
+}
+
 /**
  * Analyzes a single URL silently using preset server preference and silent retry fallback.
  * Bypasses all interactive modal prompts.
@@ -84,23 +107,7 @@ export function extractBatchUrls(rawText) {
  */
 export async function analyzeUrlSilent(url, preferServer = "auto") {
   // Check if URL is a Playlist or Album link -> Skip in Batch Mode
-  const isPlaylistOrAlbumUrl = (() => {
-    if (url.includes("youtube.com") || url.includes("youtu.be")) {
-      const parsed = new URL(url.includes("youtu.be") ? "https://" + url : url);
-      return (
-        parsed.hostname.includes("youtube.com") &&
-        parsed.pathname.startsWith("/playlist") &&
-        (parsed.searchParams.has("list") || parsed.pathname !== "/playlist/")
-      );
-    }
-    return (
-      url.includes("/playlist/") ||
-      url.includes("/playlist?") ||
-      url.includes("/album/")
-    );
-  })();
-
-  if (isPlaylistOrAlbumUrl) {
+  if (isBatchPlaylistOrAlbumUrl(url)) {
     return {
       status: false,
       isPlaylist: true,
@@ -165,6 +172,7 @@ export async function analyzeUrlSilent(url, preferServer = "auto") {
     } else if (
       url.includes("twitter.com") ||
       /(?:^|[/.])x\.com(?:[/?#:]|$)/i.test(url) ||
+      /(?:^|[/.])t\.co(?:[/?#:]|$)/i.test(url) ||
       url.includes("fxtwitter.com") ||
       url.includes("vxtwitter.com") ||
       url.includes("fixupx.com")
@@ -186,7 +194,11 @@ export async function analyzeUrlSilent(url, preferServer = "auto") {
       data = await scrapePinterest(url);
     } else if (url.includes("music.apple.com")) {
       data = await scrapeAppleMusic(url);
-    } else if (url.includes("facebook.com") || url.includes("fb.watch")) {
+    } else if (
+      url.includes("facebook.com") ||
+      url.includes("fb.watch") ||
+      url.includes("fb.com")
+    ) {
       data = await scrapeFacebook(url);
     } else if (
       url.includes("xiaohongshu.com") ||
@@ -208,7 +220,7 @@ export async function analyzeUrlSilent(url, preferServer = "auto") {
       data = await scrapeThreads(url);
     } else if (url.includes("bandcamp.com")) {
       data = await scrapeBandcamp(url);
-    } else if (url.includes("pixiv.net")) {
+    } else if (url.includes("pixiv.net") || url.includes("pixiv.me")) {
       data = await scrapePixiv(url);
     } else if (url.includes("reddit.com") || url.includes("redd.it")) {
       data = await scrapeReddit(url);

@@ -14,16 +14,53 @@ import {
   shareAppBtn,
 } from "./core.js";
 
+function escapeHtml(str) {
+  return String(str ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[ch]);
+}
+
+function parseSemver(ver) {
+  const clean = String(ver || "").trim().replace(/^v/i, "");
+  const [corePart, ...preParts] = clean.split("-");
+  const core = corePart.split(".").map((n) => parseInt(n, 10) || 0);
+  const preStr = preParts.join("-").trim();
+  const pre = preStr ? preStr.split(".") : [];
+  return { core, pre };
+}
+
 export function isNewerVersion(latest, current) {
   if (!latest || !current) return false;
-  const parse = (v) => v.split(".").map((n) => parseInt(n, 10) || 0);
-  const l = parse(latest);
-  const c = parse(current);
-  for (let i = 0; i < Math.max(l.length, c.length); i++) {
-    const numL = l[i] || 0;
-    const numC = c[i] || 0;
+  const l = parseSemver(latest);
+  const c = parseSemver(current);
+  const maxCore = Math.max(l.core.length, c.core.length);
+  for (let i = 0; i < maxCore; i++) {
+    const numL = l.core[i] || 0;
+    const numC = c.core[i] || 0;
     if (numL > numC) return true;
     if (numL < numC) return false;
+  }
+  // Core numbers equal: stable release > prerelease
+  if (l.pre.length === 0 && c.pre.length > 0) return true;
+  if (l.pre.length > 0 && c.pre.length === 0) return false;
+  const maxPre = Math.max(l.pre.length, c.pre.length);
+  for (let i = 0; i < maxPre; i++) {
+    if (l.pre[i] === undefined) return false;
+    if (c.pre[i] === undefined) return true;
+    const lNum = /^\d+$/.test(l.pre[i]) ? parseInt(l.pre[i], 10) : null;
+    const cNum = /^\d+$/.test(c.pre[i]) ? parseInt(c.pre[i], 10) : null;
+    if (lNum !== null && cNum !== null) {
+      if (lNum > cNum) return true;
+      if (lNum < cNum) return false;
+    } else {
+      const cmp = l.pre[i].localeCompare(c.pre[i]);
+      if (cmp > 0) return true;
+      if (cmp < 0) return false;
+    }
   }
   return false;
 }
@@ -46,7 +83,7 @@ async function fetchLatestRelease() {
   return data;
 }
 
-function formatChangelog(raw, latest, publishedAt, lang = {}) {
+export function formatChangelog(raw, latest, publishedAt, lang = {}) {
   const badgeText = lang["label-latest"] || "LATEST";
   const pubDate = publishedAt ? new Date(publishedAt) : new Date();
   const dateStr = !isNaN(pubDate.getTime())
@@ -100,9 +137,9 @@ function formatChangelog(raw, latest, publishedAt, lang = {}) {
       <li style="display:flex;align-items:flex-start;gap:9px;line-height:1.4;font-size:0.84rem;text-align:left;">
         <span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:#d9778a;margin-top:6px;flex-shrink:0;"></span>
         <div style="flex:1;word-break:break-word;">
-          <strong style="color:var(--text-main, #1a1917);font-weight:700;">${item.title}</strong>${
+          <strong style="color:var(--text-main, #1a1917);font-weight:700;">${escapeHtml(item.title)}</strong>${
             item.desc
-              ? ` <span style="color:var(--text-muted, #666);">${item.desc}</span>`
+              ? ` <span style="color:var(--text-muted, #666);">${escapeHtml(item.desc)}</span>`
               : ""
           }
         </div>
@@ -114,10 +151,10 @@ function formatChangelog(raw, latest, publishedAt, lang = {}) {
     <div style="margin:10px 0 14px 0;padding:14px 16px;background:var(--bg-card, rgba(0,0,0,0.03));border:1px solid var(--border-color, rgba(0,0,0,0.08));border-radius:14px;text-align:left;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
         <div style="display:inline-flex;align-items:center;gap:8px;">
-          <span style="font-size:1.15rem;font-weight:800;font-family:var(--font-serif, inherit);color:var(--text-main, #1a1917);letter-spacing:-0.2px;">v${latest}</span>
-          <span style="background:#1a1917;color:#fff;font-size:0.62rem;font-weight:700;padding:2px 7px;border-radius:4px;letter-spacing:0.5px;text-transform:uppercase;line-height:1.4;">${badgeText}</span>
+          <span style="font-size:1.15rem;font-weight:800;font-family:var(--font-serif, inherit);color:var(--text-main, #1a1917);letter-spacing:-0.2px;">v${escapeHtml(latest)}</span>
+          <span style="background:#1a1917;color:#fff;font-size:0.62rem;font-weight:700;padding:2px 7px;border-radius:4px;letter-spacing:0.5px;text-transform:uppercase;line-height:1.4;">${escapeHtml(badgeText)}</span>
         </div>
-        ${dateStr ? `<span style="font-size:0.8rem;color:var(--text-muted, #888);font-weight:500;">${dateStr}</span>` : ""}
+        ${dateStr ? `<span style="font-size:0.8rem;color:var(--text-muted, #888);font-weight:500;">${escapeHtml(dateStr)}</span>` : ""}
       </div>
       <div style="height:1px;background:var(--border-color, rgba(0,0,0,0.08));margin:10px 0 12px 0;"></div>
       <ul style="list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:9px;max-height:170px;overflow-y:auto;">
@@ -268,10 +305,10 @@ function showUpdateModal(data, latest, isManual = false) {
       ${changelogHtml}
       <div style="margin-top:12px;display:flex;flex-direction:column;gap:8px;">
         <button id="inAppUpdateBtn" class="primary-btn" style="width:100%;padding:11px 16px;border-radius:8px;font-weight:700;cursor:pointer;border:none;background:var(--primary);color:#fff;">
-          ${btnLabel}
+          ${escapeHtml(btnLabel)}
         </button>
         <span id="manualRepoLink" style="font-size:0.8rem;color:var(--text-muted, #888);text-decoration:underline;cursor:pointer;">
-          ${openGithubLabel}
+          ${escapeHtml(openGithubLabel)}
         </span>
       </div>
     </div>
@@ -340,13 +377,14 @@ export async function checkUpdate() {
 }
 
 export async function autoCheckUpdate() {
+  if (typeof localStorage === "undefined") return;
   if (localStorage.getItem("mori_auto_update") === "false") return;
 
   try {
     const data = await fetchLatestRelease();
     const latest = (data?.tag_name || "").replace(/^v/i, "");
     const skipKey = `mori_skip_auto_update_v${latest}`;
-    if (localStorage.getItem(skipKey)) return;
+    if (typeof localStorage === "undefined" || localStorage.getItem(skipKey)) return;
 
     if (latest && isNewerVersion(latest, APP_VERSION)) {
       showUpdateModal(data, latest, false);

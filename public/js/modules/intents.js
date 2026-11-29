@@ -27,6 +27,7 @@ import {
   setLastHandledLinkTime,
   setHistoryUnlocked,
   setSettingsUnlocked,
+  setGalleryUnlocked,
   updateGreeting,
 } from "./core.js";
 import { renderHistory } from "../ui.js";
@@ -279,6 +280,7 @@ if (App && typeof App.addListener === "function") {
       setIntentPending(false);
       setHistoryUnlocked(false);
       setSettingsUnlocked(false);
+      setGalleryUnlocked(false);
     }
   });
 }

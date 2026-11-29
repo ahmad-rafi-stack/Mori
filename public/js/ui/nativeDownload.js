@@ -14,6 +14,7 @@ import {
   generateFileName,
   detectPlatformFolder,
   resolveUniqueFileName,
+  releaseReservedFileName,
 } from "../downloader/filename.js";
 import { cleanDownloadUrl, buildDownloadHeaders } from "../downloader/headers.js";
 import { needsAsyncResolving, resolveDownloadUrl } from "../downloader/resolver.js";
@@ -208,6 +209,8 @@ export async function startNativeDownload(
   let itemCancelled = false;
   let progressListener = null;
   let progressUrl = url;
+  let reservedFullPath = null;
+  let reservedFileName = null;
 
   downloadBubble.addDownload({
     id: dlId,
@@ -412,16 +415,6 @@ export async function startNativeDownload(
     const directoriesToTry = ["EXTERNAL_STORAGE", "DOCUMENTS", "EXTERNAL"];
 
     if (Filesystem) {
-      for (const dir of directoriesToTry) {
-        await Filesystem.mkdir({
-          path: fullPath,
-          directory: dir,
-          recursive: true,
-        }).catch((e) => {
-          console.warn(`Mkdir on ${dir} failed or exists:`, e);
-        });
-      }
-
       const uniqueRes = await resolveUniqueFileName(
         fullPath,
         fileName,
@@ -438,6 +431,8 @@ export async function startNativeDownload(
         };
       }
       fileName = uniqueRes.fileName;
+      reservedFullPath = fullPath;
+      reservedFileName = fileName;
     }
 
     const checkCancelled = () =>
@@ -586,6 +581,9 @@ export async function startNativeDownload(
       error: errorMsg,
     };
   } finally {
+    if (reservedFileName) {
+      releaseReservedFileName(reservedFullPath, reservedFileName);
+    }
     window._moriActiveDownloadsCount = Math.max(
       0,
       (window._moriActiveDownloadsCount || 1) - 1,
