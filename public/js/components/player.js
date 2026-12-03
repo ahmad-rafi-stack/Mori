@@ -842,7 +842,76 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
 
   bigPlay.onclick = togglePlay;
   playBtn.onclick = togglePlay;
-  video.onclick = togglePlay;
+
+  let singleTapTimer = null;
+  let lastSeekTimestamp = 0;
+  let seekHideTimer = null;
+  let accumulatedSeek = 0;
+  let activeSeekSide = null;
+
+  const createSideSeekIndicator = (side) => {
+    const el = document.createElement("div");
+    el.className = `mori-seek-indicator mori-seek-${side}`;
+    el.style.cssText = [
+      "position:absolute",
+      "top:50%",
+      side === "left" ? "left:14%" : "right:14%",
+      "transform:translateY(-50%) scale(0.9)",
+      "display:flex",
+      "flex-direction:column",
+      "align-items:center",
+      "justify-content:center",
+      "gap:4px",
+      "padding:10px 14px",
+      "border-radius:14px",
+      "background:rgba(0,0,0,0.62)",
+      "color:#fff",
+      "font-size:13px",
+      "font-weight:700",
+      "pointer-events:none",
+      "opacity:0",
+      "transition:opacity 0.16s ease, transform 0.16s ease",
+      "z-index:25",
+    ].join(";");
+    playerContainer.appendChild(el);
+    return el;
+  };
+
+  const seekIndicatorLeft = createSideSeekIndicator("left");
+  const seekIndicatorRight = createSideSeekIndicator("right");
+
+  const showSideSeekIndicator = (isRight, totalDelta) => {
+    const activeEl = isRight ? seekIndicatorRight : seekIndicatorLeft;
+    const otherEl = isRight ? seekIndicatorLeft : seekIndicatorRight;
+    otherEl.style.opacity = "0";
+    otherEl.style.transform = "translateY(-50%) scale(0.9)";
+
+    const absSec = Math.abs(totalDelta);
+    const label = isRight ? `+${absSec}s` : `-${absSec}s`;
+    activeEl.innerHTML = `<svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="${isRight ? "M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z" : "M20 18l-8.5-6L20 6v12zm-9-12v12l-8.5-6L11 6z"}"/></svg><span>${label}</span>`;
+    activeEl.style.opacity = "1";
+    activeEl.style.transform = "translateY(-50%) scale(1)";
+
+    clearTimeout(seekHideTimer);
+    seekHideTimer = setTimeout(() => {
+      activeEl.style.opacity = "0";
+      activeEl.style.transform = "translateY(-50%) scale(0.9)";
+      accumulatedSeek = 0;
+      activeSeekSide = null;
+    }, 650);
+  };
+
+  video.onclick = (e) => {
+    if (e) e.stopPropagation();
+    // Ignore synthetic click fired right after a double-tap seek
+    if (Date.now() - lastSeekTimestamp < 420) return;
+    clearTimeout(singleTapTimer);
+    singleTapTimer = setTimeout(() => {
+      singleTapTimer = null;
+      if (Date.now() - lastSeekTimestamp < 420) return;
+      togglePlay();
+    }, 260);
+  };
 
   video.ontimeupdate = updateProgress;
   video.onloadedmetadata = () => {
@@ -926,42 +995,57 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
   );
   window.addEventListener("touchend", stopDrag);
 
-  // Double Tap Seek Logic
+  // Double Tap Seek Logic (does not pause playback; shows indicator on left/right side)
   let lastTap = 0;
+  let lastTapSide = null;
   playerContainer.addEventListener(
     "touchstart",
     (e) => {
-      const now = Date.now();
-      const tapDelay = now - lastTap;
-      lastTap = now;
+      if (
+        e.target?.closest?.(
+          ".mori-controls, .mori-progress-bar, .mori-unmute-badge, .mori-fs-close, button",
+        )
+      ) {
+        return;
+      }
+      if (!e.touches || e.touches.length !== 1) return;
 
-      if (tapDelay < 300) {
-        // Double Tap Detected
-        const rect = playerContainer.getBoundingClientRect();
-        const touchX = e.touches[0].clientX - rect.left;
-        const isRight = touchX > rect.width / 2;
+      const now = Date.now();
+      const rect = playerContainer.getBoundingClientRect();
+      const touchX = e.touches[0].clientX - rect.left;
+      const isRight = touchX > rect.width / 2;
+      const side = isRight ? "right" : "left";
+      const tapDelay = now - lastTap;
+      const isSameSide = !lastTapSide || lastTapSide === side;
+      const isContinuation =
+        activeSeekSide === side && now - lastSeekTimestamp < 600;
+
+      lastTap = now;
+      lastTapSide = side;
+
+      if ((tapDelay < 300 && isSameSide) || isContinuation) {
+        // Double Tap (or rapid continuation tap) Detected — cancel pending single-tap pause
+        clearTimeout(singleTapTimer);
+        singleTapTimer = null;
+        lastSeekTimestamp = now;
 
         const seekAmount = isRight ? 5 : -5;
+        const maxDur =
+          Number.isFinite(video.duration) && video.duration > 0
+            ? video.duration
+            : video.currentTime + Math.max(0, seekAmount);
         video.currentTime = Math.max(
           0,
-          Math.min(video.duration, video.currentTime + seekAmount),
+          Math.min(maxDur, video.currentTime + seekAmount),
         );
 
-        // Visual Feedback
-        bigPlay.innerHTML = `<div style="display:flex; flex-direction:column; align-items:center; gap:5px">
-            <svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor">
-              <path d="${isRight ? "M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z" : "M20 18l-8.5-6L20 6v12zm-9-12v12l-8.5-6L11 6z"}"/>
-            </svg>
-            <div style="font-size:14px; font-weight:bold">${isRight ? "+5s" : "-5s"}</div>
-          </div>`;
-        bigPlay.classList.add("visible");
-        setTimeout(() => {
-          bigPlay.classList.remove("visible");
-          // Reset to play icon for next pause
-          setTimeout(() => {
-            bigPlay.innerHTML = `<svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>`;
-          }, 300);
-        }, 600);
+        if (activeSeekSide === side) {
+          accumulatedSeek += seekAmount;
+        } else {
+          activeSeekSide = side;
+          accumulatedSeek = seekAmount;
+        }
+        showSideSeekIndicator(isRight, accumulatedSeek);
 
         e.preventDefault();
       } else {
@@ -987,6 +1071,9 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
 
   // Return cleanup function to remove window listeners when player is destroyed
   playerContainer._cleanup = () => {
+    clearTimeout(singleTapTimer);
+    clearTimeout(seekHideTimer);
+    clearTimeout(hideTimeout);
     if (playerContainer.classList.contains("mori-fullscreen")) {
       exitCustomFullscreen();
     }
