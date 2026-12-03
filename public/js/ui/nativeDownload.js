@@ -208,6 +208,7 @@ export async function startNativeDownload(
   const dlId = `dl_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
   let itemCancelled = false;
   let progressListener = null;
+  let parallelProgressHandler = null;
   let progressUrl = url;
   let reservedFullPath = null;
   let reservedFileName = null;
@@ -219,6 +220,9 @@ export async function startNativeDownload(
     type: type,
     onCancel: () => {
       itemCancelled = true;
+      try {
+        window.MoriMainBridge?.cancelParallelDownload?.(progressUrl);
+      } catch (_) {}
     },
   });
 
@@ -348,6 +352,12 @@ export async function startNativeDownload(
       } catch (e) {
         console.warn("Could not attach Filesystem progress listener:", e);
       }
+    }
+    if (typeof window !== "undefined") {
+      parallelProgressHandler = (ev) => {
+        if (ev?.detail) onRealProgress(ev.detail);
+      };
+      window.addEventListener("mori_parallel_progress", parallelProgressHandler);
     }
 
     const ext = resolveExtension(type, url);
@@ -606,6 +616,15 @@ export async function startNativeDownload(
       try {
         await progressListener.remove?.();
       } catch (_) {}
+    }
+    if (parallelProgressHandler && typeof window !== "undefined") {
+      try {
+        window.removeEventListener(
+          "mori_parallel_progress",
+          parallelProgressHandler,
+        );
+      } catch (_) {}
+      parallelProgressHandler = null;
     }
   }
 }

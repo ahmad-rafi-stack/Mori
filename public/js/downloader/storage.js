@@ -47,7 +47,14 @@ function getHeaderCaseInsensitive(headersObj, name) {
  * Probes Content-Length header if not yet reported by native stream.
  * Never buffers full bodies via CapacitorHttp GET to prevent OOM / data waste.
  */
-export async function probeContentLength(url, headers = {}) {
+export async function probeContentLength(
+  url,
+  headers = {},
+  {
+    httpClient = CapacitorHttp,
+    fetchImpl = typeof fetch === "function" ? fetch : null,
+  } = {},
+) {
   if (!url || typeof url !== "string" || !url.startsWith("http")) return 0;
 
   const isInvalidContentType = (ct) => {
@@ -66,8 +73,8 @@ export async function probeContentLength(url, headers = {}) {
 
   // 1. HEAD request via CapacitorHttp (safe: no response body)
   try {
-    if (CapacitorHttp?.request) {
-      const headRes = await CapacitorHttp.request({
+    if (httpClient?.request) {
+      const headRes = await httpClient.request({
         method: "HEAD",
         url,
         headers,
@@ -86,15 +93,50 @@ export async function probeContentLength(url, headers = {}) {
           if (parsed >= MIN_VALID_MEDIA_BYTES) return parsed;
         }
       }
+      // 1b. If HEAD was rejected (405) or omitted Content-Length, probe 1 byte via Range GET
+      if (
+        nativeHeadStatus === 405 ||
+        (nativeHeadStatus >= 200 && nativeHeadStatus < 400)
+      ) {
+        try {
+          const rangeRes = await httpClient.request({
+            method: "GET",
+            url,
+            headers: { ...headers, Range: "bytes=0-0" },
+            connectTimeout: 6000,
+            readTimeout: 6000,
+          });
+          const rStatus = rangeRes?.status || 0;
+          if (rStatus === 206 || (rStatus >= 200 && rStatus < 400)) {
+            const rh = rangeRes?.headers || {};
+            const rct = getHeaderCaseInsensitive(rh, "content-type");
+            if (!isInvalidContentType(rct)) {
+              const cr = getHeaderCaseInsensitive(rh, "content-range");
+              const m = String(cr || "").match(/\/(\d+)\s*$/);
+              if (m && m[1]) {
+                const total = parseInt(m[1], 10);
+                if (total >= MIN_VALID_MEDIA_BYTES) return total;
+              }
+              if (rStatus === 200) {
+                const parsed = parseInt(
+                  getHeaderCaseInsensitive(rh, "content-length") || "0",
+                  10,
+                );
+                if (parsed >= MIN_VALID_MEDIA_BYTES) return parsed;
+              }
+            }
+          }
+        } catch (_) {}
+      }
     }
   } catch (_) {}
 
   // 2. HEAD request via fetch (only if CapacitorHttp was unavailable or errored)
-  if (nativeHeadStatus === 0) {
+  if (nativeHeadStatus === 0 && fetchImpl) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 5000);
     try {
-      const res = await fetch(url, {
+      const res = await fetchImpl(url, {
         method: "HEAD",
         headers,
         signal: ctrl.signal,
@@ -118,12 +160,13 @@ export async function probeContentLength(url, headers = {}) {
   // 3. Fallback Range GET (bytes=0-0) via fetch ONLY when CapacitorHttp did not already respond
   // (in Capacitor WebView, fetch strips Referer/User-Agent and fails CORS on most media CDNs)
   if (nativeHeadStatus > 0) return 0;
+  if (!fetchImpl) return 0;
 
   const rangeCtrl = new AbortController();
   const rangeTimer = setTimeout(() => rangeCtrl.abort(), 5000);
   let rangeRes = null;
   try {
-    rangeRes = await fetch(url, {
+    rangeRes = await fetchImpl(url, {
       method: "GET",
       headers: { ...headers, Range: "bytes=0-0" },
       signal: rangeCtrl.signal,
@@ -230,7 +273,37 @@ export async function saveToStorage({
           if (isBypassSsl) dlOpts.disableSSLValidation = true;
           if (isForceIpv4) dlOpts.ipv4Only = true;
 
-          const tempSaved = await Filesystem.downloadFile(dlOpts);
+          // On iOS native, try 4-connection parallel Range download for large files (>5MB)
+          // Automatically falls back to Filesystem.downloadFile if unsupported or <5MB
+          let tempSaved = null;
+          if (
+            attempts === 1 &&
+            typeof window !== "undefined" &&
+            typeof window.MoriMainBridge?.downloadFileParallel === "function" &&
+            actualDownloadUrl.startsWith("http") &&
+            !actualDownloadUrl.toLowerCase().includes(".m3u8")
+          ) {
+            try {
+              const pRes = await window.MoriMainBridge.downloadFileParallel({
+                url: actualDownloadUrl,
+                path: fullPath + "/" + tempFileName,
+                directory: dir,
+                headers: downloadHeaders,
+                connections: 4,
+              });
+              if (pRes?.cancelled || checkCancelled()) {
+                await cleanupTempFiles(fullPath, tempFileName, directoriesToTry);
+                return { savedFile: null, successfulDir, cancelled: true };
+              }
+              if (pRes?.success) {
+                tempSaved = { path: fullPath + "/" + tempFileName };
+              }
+            } catch (_) {}
+          }
+
+          if (!tempSaved) {
+            tempSaved = await Filesystem.downloadFile(dlOpts);
+          }
           if (tempSaved) {
             // Guard against saving small HTML error / 403 access denied pages as video files
             const stat = await Filesystem.stat({

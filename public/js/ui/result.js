@@ -32,12 +32,59 @@ import {
   releaseReservedFileName,
 } from "../downloader/filename.js";
 
+/**
+ * Returns a lightweight resized preview URL for heavy high-res Pixiv images
+ * so older low-RAM devices (e.g. iPhone 7 Plus) don't hit WebKit Jetsam OOM.
+ * Download buttons & PDF export still use the original full-resolution URL.
+ */
+export function buildLightweightPreviewUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  const lower = rawUrl.toLowerCase();
+  const isPixivImage =
+    (lower.includes("pixiv.re/") || lower.includes("pximg.net/")) &&
+    !lower.includes(".gif") &&
+    !lower.includes(".zip") &&
+    !lower.includes("ugoira");
+  if (isPixivImage) {
+    return `https://images.weserv.nl/?url=${encodeURIComponent(rawUrl)}&w=900&q=75&we`;
+  }
+  return rawUrl;
+}
+
+export function formatDownloadOptionLabel(dl, index, allDownloads = []) {
+  const cleanType = (dl?.type || "")
+    .replace(/\s*\[(MP3|MP4|JPG|PNG|WEBP)\]/gi, "")
+    .trim();
+  const baseLabel = dl?.quality ? `${cleanType} - ${dl.quality}` : cleanType;
+  if (dl?.isMirror && Array.isArray(allDownloads)) {
+    const normType = cleanType.toLowerCase();
+    const hasNonMirrorSameType = allDownloads.some(
+      (item, i) =>
+        i !== index &&
+        !item?.isMirror &&
+        (item?.type || "")
+          .replace(/\s*\[(MP3|MP4|JPG|PNG|WEBP)\]/gi, "")
+          .trim()
+          .toLowerCase() === normType,
+    );
+    if (hasNonMirrorSameType && !/\bmirror\b/i.test(baseLabel)) {
+      return `${baseLabel} (Mirror)`;
+    }
+  }
+  return baseLabel;
+}
+
 export function renderMediaSlides(container, items, resultThumbnail) {
   if (!container) return;
 
-  // Cleanup old players before clearing
+  // Cleanup old players and revoke image blob URLs before clearing
   container.querySelectorAll(".mori-player-container").forEach((pc) => {
     if (pc._cleanup) pc._cleanup();
+  });
+  container.querySelectorAll("img[data-blob-url]").forEach((img) => {
+    try {
+      URL.revokeObjectURL(img.dataset.blobUrl);
+    } catch (_) {}
   });
   container.innerHTML = "";
 
@@ -366,12 +413,23 @@ export function renderMediaSlides(container, items, resultThumbnail) {
         slide.appendChild(placeholder);
       } else {
         const img = document.createElement("img");
+        img.decoding = "async";
         const imageSrc =
           (typeof dl.url === "string" && dl.url ? dl.url : "") ||
           dl.thumbnail ||
           resultThumbnail ||
           "";
-        setupImageLoading(img, imageSrc, dl.thumbnail || resultThumbnail);
+        const previewSrc = isLocal
+          ? imageSrc
+          : buildLightweightPreviewUrl(imageSrc);
+        const fbThumb = dl.thumbnail || resultThumbnail || "";
+        img.dataset.lazySrc = previewSrc;
+        img.dataset.origSrc = imageSrc;
+        img.dataset.fallbackThumb = fbThumb;
+        if (items.length <= 1 || index <= 1) {
+          img.dataset.loaded = "1";
+          setupImageLoading(img, previewSrc, fbThumb, imageSrc);
+        }
         slide.appendChild(img);
       }
     }
@@ -395,7 +453,12 @@ export function renderMediaSlides(container, items, resultThumbnail) {
 /**
  * Robust image loader with proxy and referer bypass
  */
-export function setupImageLoading(img, src, resultThumbnail) {
+export function setupImageLoading(
+  img,
+  src,
+  resultThumbnail,
+  originalUnproxiedUrl = "",
+) {
   let fallbackThumb = resultThumbnail || "";
   const isIndownAsset =
     fallbackThumb.includes("indown.io") &&
@@ -412,6 +475,7 @@ export function setupImageLoading(img, src, resultThumbnail) {
     fallbackThumb = "";
   }
 
+  img.style.display = "";
   img.src = src || fallbackThumb || "";
   img.referrerPolicy = "no-referrer";
   img.onerror = () => {
@@ -472,16 +536,22 @@ export function setupImageLoading(img, src, resultThumbnail) {
 
     if (!img.dataset.retry) {
       img.dataset.retry = "1";
-      const originalSrc = img.src;
-      img.src = `https://images.weserv.nl/?url=${encodeURIComponent(originalSrc)}&default=${encodeURIComponent(originalSrc)}`;
+      const originalSrc = originalUnproxiedUrl || img.src;
+      if (img.src.includes("weserv.nl") && originalSrc && img.src !== originalSrc) {
+        img.src = originalSrc;
+      } else {
+        img.src = `https://images.weserv.nl/?url=${encodeURIComponent(originalSrc)}&default=${encodeURIComponent(originalSrc)}`;
+      }
     } else if (
       img.dataset.retry === "1" &&
       window.Capacitor?.isNativePlatform?.()
     ) {
       img.dataset.retry = "2";
-      const targetUrl = img.src.includes("weserv.nl")
-        ? decodeURIComponent(img.src.split("url=")[1].split("&")[0])
-        : img.src;
+      const targetUrl =
+        originalUnproxiedUrl ||
+        (img.src.includes("weserv.nl")
+          ? decodeURIComponent(img.src.split("url=")[1].split("&")[0])
+          : img.src);
 
       let referer = "https://www.google.com/";
       if (
@@ -531,7 +601,27 @@ export function setupImageLoading(img, src, resultThumbnail) {
           },
         })
           .then((res) => {
-            if (res.data) {
+            if (!res?.data) return;
+            if (img.dataset.blobUrl) {
+              try {
+                URL.revokeObjectURL(img.dataset.blobUrl);
+              } catch (_) {}
+              delete img.dataset.blobUrl;
+            }
+            if (
+              typeof URL !== "undefined" &&
+              typeof URL.createObjectURL === "function" &&
+              (res.data instanceof Blob ||
+                res.data.constructor?.name === "Blob")
+            ) {
+              const objUrl = URL.createObjectURL(res.data);
+              img.dataset.blobUrl = objUrl;
+              img.src = objUrl;
+            } else if (typeof res.data === "string") {
+              img.src = res.data.startsWith("data:")
+                ? res.data
+                : `data:image/jpeg;base64,${res.data}`;
+            } else {
               const reader = new FileReader();
               reader.onloadend = () => (img.src = reader.result);
               reader.readAsDataURL(res.data);
@@ -560,6 +650,33 @@ export function updateSliderUI() {
   slides.forEach((slide, index) => {
     const media = slide.querySelector("video, audio");
     const playerContainer = slide.querySelector(".mori-player-container");
+    const lazyImg = slide.querySelector("img[data-lazy-src]");
+    if (lazyImg) {
+      const dist = Math.abs(index - currentSlideIndex);
+      if (dist <= 1) {
+        if (lazyImg.dataset.loaded !== "1") {
+          lazyImg.dataset.loaded = "1";
+          delete lazyImg.dataset.retry;
+          setupImageLoading(
+            lazyImg,
+            lazyImg.dataset.lazySrc,
+            lazyImg.dataset.fallbackThumb || "",
+            lazyImg.dataset.origSrc || "",
+          );
+        }
+      } else if (dist > 2 && lazyImg.dataset.loaded === "1") {
+        // Release decoded image memory on far-away slides (critical for 3 GB RAM iOS devices)
+        if (lazyImg.dataset.blobUrl) {
+          try {
+            URL.revokeObjectURL(lazyImg.dataset.blobUrl);
+          } catch (_) {}
+          delete lazyImg.dataset.blobUrl;
+        }
+        lazyImg.removeAttribute("src");
+        delete lazyImg.dataset.loaded;
+        delete lazyImg.dataset.retry;
+      }
+    }
     if (index === currentSlideIndex) {
       slide.classList.add("active");
       if (
@@ -661,6 +778,10 @@ export function renderResult(result, originalUrl) {
     (/tiktok\.com/i.test(urlInput.value) ||
       (result.title && /tiktok/i.test(result.title.toLowerCase()))) &&
     !sliderItems.some((dl) => dl.type === "IMAGE" || dl.type === "PHOTO");
+  const isTerabox =
+    /terabox|1024terabox|teraboxapp|teraboxlink|freeterabox|4funbox|mirrobox|nephobox|momerybox/i.test(
+      urlInput.value || originalUrl || result.sourceUrl || "",
+    );
 
   if (isDouyin) {
     const hasPhoto = sliderItems.some((dl) => {
@@ -679,6 +800,16 @@ export function renderResult(result, originalUrl) {
         : sliderItems.length > 0
           ? [sliderItems[0]]
           : [];
+    }
+  } else if (isTerabox) {
+    // Prefer Fast Stream (m3u8) for smooth preview playback instead of throttled Direct Download
+    const m3u8Item = sliderItems.find(
+      (dl) =>
+        (typeof dl.url === "string" && dl.url.toLowerCase().includes(".m3u8")) ||
+        /m3u8|fast\s*stream/i.test(dl.quality || ""),
+    );
+    if (m3u8Item) {
+      sliderItems = [m3u8Item];
     }
   } else if (isBilibili || isRedNoteVideo || isTwitterVideo || isTikTokVideo) {
     const firstItem = sliderItems.find((dl) => !dl.isMirror) || sliderItems[0];
@@ -1177,7 +1308,7 @@ export function renderResult(result, originalUrl) {
         btn.classList.add("dl-track-item");
         btn.innerHTML = `<span class="track-title">${escapeHtml(cleanType)}</span><div class="dl-badge">${translations[currentLang]["label-download"]}</div>`;
       } else {
-        const label = dl.quality ? `${cleanType} - ${dl.quality}` : cleanType;
+        const label = formatDownloadOptionLabel(dl, index, result.downloads);
         btn.innerHTML = `<div>${translations[currentLang]["label-download"]} ${index + 1}</div><span>${escapeHtml(label)}</span>`;
       }
 

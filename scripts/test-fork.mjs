@@ -740,3 +740,182 @@ test("bug fixes: Gallery lock, batchManager youtu.be, resultModal AbortControlle
     else globalThis.localStorage = prevStorage;
   }
 });
+
+test("Stage 3: TikWM Server 1 scraper returns HD/SD/MP3 with exact byte sizes and handles photo slideshows", async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  if (!globalThis.document) globalThis.document = { getElementById: () => null, querySelectorAll: () => [] };
+  if (!globalThis.window) globalThis.window = { location: { pathname: "/" } };
+  try {
+    const { scrapeTikTokViaTikWM } = await import("../public/js/scrapers/index.js");
+
+    // 1. Video with hdplay, play, music, and exact sizes
+    const vidRes = await scrapeTikTokViaTikWM("https://vt.tiktok.com/ZTestVid/", async () => ({
+      data: {
+        code: 0,
+        data: {
+          title: "Join trend doja #fyp",
+          author: { unique_id: "creator_id" },
+          cover: "https://cdn.example.com/cover.jpg",
+          hdplay: "https://cdn.example.com/hd.mp4",
+          play: "https://cdn.example.com/sd.mp4",
+          music: "https://cdn.example.com/audio.mp3",
+          hd_size: 4500000,
+          size: 1200000,
+        },
+      },
+    }));
+    assert.equal(vidRes?.status, true);
+    assert.equal(vidRes.result.author, "@creator_id");
+    assert.equal(vidRes.result.title, "Join trend doja #fyp");
+    assert.equal(vidRes.result.downloads.length, 3);
+    assert.equal(vidRes.result.downloads[0].type, "1080p");
+    assert.equal(vidRes.result.downloads[0].size, 4500000);
+    assert.equal(vidRes.result.downloads[1].type, "720p");
+    assert.equal(vidRes.result.downloads[1].size, 1200000);
+    assert.equal(vidRes.result.downloads[2].type, "MP3");
+
+    // 2. Slideshow photo post
+    const photoRes = await scrapeTikTokViaTikWM("https://vt.tiktok.com/ZTestPhoto/", async () => ({
+      data: {
+        code: 0,
+        data: {
+          title: "Photo dump",
+          author: { unique_id: "photog" },
+          images: ["https://cdn.example.com/1.jpg", "https://cdn.example.com/2.jpg"],
+          music: "https://cdn.example.com/bg.mp3",
+        },
+      },
+    }));
+    assert.equal(photoRes?.status, true);
+    assert.equal(photoRes.result.downloads.filter((d) => d.type === "PHOTO").length, 2);
+    assert.equal(photoRes.result.downloads.filter((d) => d.type === "MP3").length, 1);
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+});
+
+test("Stage 3: Instagram metadata uses Mobile Safari embed UA and facebookexternalhit fallback", async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  if (!globalThis.document) globalThis.document = { getElementById: () => null, querySelectorAll: () => [] };
+  if (!globalThis.window) globalThis.window = { location: { pathname: "/" } };
+  try {
+    const { fetchInstagramEmbedMetadata } = await import("../public/js/scrapers/index.js");
+
+    // 1. Mobile Safari embed HTML with UsernameText + Caption (prefixed by username)
+    let seenUa = "";
+    const meta1 = await fetchInstagramEmbedMetadata(
+      "https://www.instagram.com/reel/AbCd12345/",
+      async (opts) => {
+        seenUa = opts.headers?.["User-Agent"] || "";
+        return {
+          data: '<span class="UsernameText">world_record_egg</span><div class="Caption">world_record_egg Sunset in Bali<div class="CaptionComments"></div></div>',
+        };
+      },
+    );
+    assert.ok(seenUa.includes("iPhone"), "Expected Mobile Safari UA for embed/captioned");
+    assert.equal(meta1?.author, "@world_record_egg");
+    assert.equal(meta1?.title, "Sunset in Bali");
+
+    // 2. Fallback to facebookexternalhit og:title / og:description when embed returns empty JS shell
+    const meta2 = await fetchInstagramEmbedMetadata(
+      "https://www.instagram.com/p/ZyXw98765/",
+      async (opts) => {
+        if (opts.url.includes("/embed/captioned/")) {
+          return { data: "<html><body><!-- empty shell --></body></html>" };
+        }
+        return {
+          data: '<meta property="og:title" content="Rafi on Instagram: &quot;Kopi pagi di Bandung&quot;" /><meta property="og:description" content="100 likes, 5 comments - rafi_dev on January 4, 2026: &quot;Kopi pagi di Bandung&quot;." />',
+        };
+      },
+    );
+    assert.equal(meta2?.author, "@rafi_dev");
+    assert.equal(meta2?.title, "Kopi pagi di Bandung");
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+});
+
+test("Stage 3: probeContentLength Range 0-0 fallback, Pixiv lightweight preview, mirror labels, and iOS parallel download", async () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  if (!globalThis.document) globalThis.document = { getElementById: () => null, querySelectorAll: () => [] };
+  if (!globalThis.window) globalThis.window = { location: { pathname: "/" } };
+  try {
+    // 1. probeContentLength falls back to Range bytes=0-0 when HEAD returns 405
+    const { probeContentLength } = await import("../public/js/downloader/storage.js");
+    const size = await probeContentLength(
+      "https://cdn.example.com/video.mp4",
+      { Referer: "https://tikdownloader.io/" },
+      {
+        httpClient: {
+          request: async (opts) => {
+            if (opts.method === "HEAD") return { status: 405, headers: {} };
+            if (opts.method === "GET" && opts.headers?.Range === "bytes=0-0") {
+              return {
+                status: 206,
+                headers: {
+                  "Content-Type": "video/mp4",
+                  "Content-Range": "bytes 0-0/4508876",
+                },
+              };
+            }
+            return { status: 500, headers: {} };
+          },
+        },
+        fetchImpl: null,
+      },
+    );
+    assert.equal(size, 4508876);
+
+    // 2. Pixiv lightweight preview URL & mirror option label differentiation
+    const { buildLightweightPreviewUrl, formatDownloadOptionLabel } = await import(
+      "../public/js/ui/result.js"
+    );
+    const pxPreview = buildLightweightPreviewUrl("https://pixiv.re/100000000-1.jpg");
+    assert.ok(pxPreview.includes("images.weserv.nl") && pxPreview.includes("w=900"));
+    assert.equal(
+      buildLightweightPreviewUrl("https://pixiv.re/100000000.gif"),
+      "https://pixiv.re/100000000.gif",
+    );
+    assert.equal(
+      buildLightweightPreviewUrl("https://cdn.example.com/photo.jpg"),
+      "https://cdn.example.com/photo.jpg",
+    );
+
+    const ttDownloads = [
+      { type: "1080p", isMirror: false },
+      { type: "720p", isMirror: false },
+      { type: "720p", isMirror: true },
+      { type: "MP3", isMirror: false },
+    ];
+    assert.equal(formatDownloadOptionLabel(ttDownloads[1], 1, ttDownloads), "720p");
+    assert.equal(formatDownloadOptionLabel(ttDownloads[2], 2, ttDownloads), "720p (Mirror)");
+
+    // 3. Static checks for iOS parallel Range downloader & TeraBox m3u8 preview
+    const swiftSrc = fs.readFileSync(
+      path.join(root, "ios/App/App/AppDelegate.swift"),
+      "utf8",
+    );
+    assert.ok(swiftSrc.includes("class MoriParallelDownloadJob"));
+    assert.ok(swiftSrc.includes("downloadFileParallel"));
+    assert.ok(swiftSrc.includes("cancelParallelDownload"));
+
+    const resultSrc = fs.readFileSync(path.join(root, "public/js/ui/result.js"), "utf8");
+    assert.ok(resultSrc.includes("const isTerabox ="));
+    assert.ok(resultSrc.includes("lazyImg.removeAttribute(\"src\")"));
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+  }
+});
+

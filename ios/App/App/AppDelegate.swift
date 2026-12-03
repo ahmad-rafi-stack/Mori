@@ -37,6 +37,8 @@ final class MoriBridgeManager: NSObject, WKScriptMessageHandler {
     static let shared = MoriBridgeManager()
     private weak var bridgeViewController: CAPBridgeViewController?
     private var hasAttached = false
+    private var activeParallelJobs: [String: MoriParallelDownloadJob] = [:]
+    private let parallelJobsLock = NSLock()
 
     func attach(to vc: CAPBridgeViewController) {
         self.bridgeViewController = vc
@@ -50,6 +52,19 @@ final class MoriBridgeManager: NSObject, WKScriptMessageHandler {
         let bridgeScript = """
         (function() {
             window.MoriMainBridge = window.MoriMainBridge || {};
+            window.__moriParallelCallbacks = window.__moriParallelCallbacks || {};
+            window.__moriResolveParallel = function(id, payload) {
+                var cb = window.__moriParallelCallbacks[id];
+                if (cb) {
+                    delete window.__moriParallelCallbacks[id];
+                    cb(payload);
+                }
+            };
+            window.__moriParallelProgress = function(url, bytes, total) {
+                window.dispatchEvent(new CustomEvent('mori_parallel_progress', {
+                    detail: { url: url, bytes: bytes, contentLength: total }
+                }));
+            };
             window.MoriMainBridge.openSnifferBrowser = function(url) {
                 if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.moriNativeBridge) {
                     window.webkit.messageHandlers.moriNativeBridge.postMessage({ action: 'openSnifferBrowser', url: String(url || '') });
@@ -64,6 +79,30 @@ final class MoriBridgeManager: NSObject, WKScriptMessageHandler {
                 var enabled = localStorage.getItem('mori_save_to_photos') !== 'false';
                 if (enabled && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.moriNativeBridge) {
                     window.webkit.messageHandlers.moriNativeBridge.postMessage({ action: 'saveToCameraRoll', path: String(path || '') });
+                }
+            };
+            window.MoriMainBridge.downloadFileParallel = function(opts) {
+                return new Promise(function(resolve) {
+                    if (!opts || !opts.url || !window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.moriNativeBridge) {
+                        resolve({ fallback: true });
+                        return;
+                    }
+                    var reqId = 'pdl_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+                    window.__moriParallelCallbacks[reqId] = resolve;
+                    window.webkit.messageHandlers.moriNativeBridge.postMessage({
+                        action: 'downloadFileParallel',
+                        requestId: reqId,
+                        url: String(opts.url || ''),
+                        path: String(opts.path || ''),
+                        directory: String(opts.directory || 'DOCUMENTS'),
+                        headers: opts.headers || {},
+                        connections: Number(opts.connections || 4)
+                    });
+                });
+            };
+            window.MoriMainBridge.cancelParallelDownload = function(url) {
+                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.moriNativeBridge) {
+                    window.webkit.messageHandlers.moriNativeBridge.postMessage({ action: 'cancelParallelDownload', url: String(url || '') });
                 }
             };
         })();
@@ -82,6 +121,27 @@ final class MoriBridgeManager: NSObject, WKScriptMessageHandler {
             openSnifferBrowser(initialUrl: url)
         } else if action == "saveToCameraRoll", let path = dict["path"] as? String {
             saveToCameraRoll(rawPath: path)
+        } else if action == "downloadFileParallel",
+                  let requestId = dict["requestId"] as? String,
+                  let urlString = dict["url"] as? String,
+                  let relPath = dict["path"] as? String {
+            let directory = (dict["directory"] as? String) ?? "DOCUMENTS"
+            let rawHeaders = (dict["headers"] as? [String: Any]) ?? [:]
+            var headers: [String: String] = [:]
+            for (k, v) in rawHeaders {
+                headers[k] = String(describing: v)
+            }
+            let connections = (dict["connections"] as? Int) ?? 4
+            startParallelDownload(
+                requestId: requestId,
+                urlString: urlString,
+                relPath: relPath,
+                directory: directory,
+                headers: headers,
+                connections: connections
+            )
+        } else if action == "cancelParallelDownload", let urlString = dict["url"] as? String {
+            cancelParallelDownload(urlString: urlString)
         }
     }
 
@@ -202,6 +262,376 @@ final class MoriBridgeManager: NSObject, WKScriptMessageHandler {
         }
         snifferVC.modalPresentationStyle = .fullScreen
         rootVC.present(snifferVC, animated: true, completion: nil)
+    }
+
+    private func resolveDestinationURL(relPath: String, directory: String) -> URL? {
+        let fm = FileManager.default
+        let searchDir: FileManager.SearchPathDirectory =
+            directory.uppercased() == "CACHE" ? .cachesDirectory : .documentDirectory
+        guard let baseDir = fm.urls(for: searchDir, in: .userDomainMask).first else {
+            return nil
+        }
+        let cleanRel = relPath
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^/+", with: "", options: .regularExpression)
+        if cleanRel.isEmpty { return nil }
+        let dest = baseDir.appendingPathComponent(cleanRel)
+        let parent = dest.deletingLastPathComponent()
+        try? fm.createDirectory(at: parent, withIntermediateDirectories: true, attributes: nil)
+        return dest
+    }
+
+    private func resolveParallelJS(requestId: String, payload: [String: Any]) {
+        guard let idData = try? JSONSerialization.data(withJSONObject: [requestId], options: []),
+              let idArrStr = String(data: idData, encoding: .utf8),
+              let payloadData = try? JSONSerialization.data(withJSONObject: payload, options: []),
+              let payloadStr = String(data: payloadData, encoding: .utf8) else { return }
+        let js = "if (window.__moriResolveParallel) { window.__moriResolveParallel((\(idArrStr))[0], \(payloadStr)); }"
+        DispatchQueue.main.async { [weak self] in
+            self?.bridgeViewController?.webView?.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    private func emitParallelProgressJS(urlString: String, bytes: Int64, total: Int64) {
+        guard let urlData = try? JSONSerialization.data(withJSONObject: [urlString], options: []),
+              let urlArrStr = String(data: urlData, encoding: .utf8) else { return }
+        let js = "if (window.__moriParallelProgress) { window.__moriParallelProgress((\(urlArrStr))[0], \(bytes), \(total)); }"
+        DispatchQueue.main.async { [weak self] in
+            self?.bridgeViewController?.webView?.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    private func startParallelDownload(
+        requestId: String,
+        urlString: String,
+        relPath: String,
+        directory: String,
+        headers: [String: String],
+        connections: Int
+    ) {
+        guard let url = URL(string: urlString),
+              let destURL = resolveDestinationURL(relPath: relPath, directory: directory) else {
+            resolveParallelJS(requestId: requestId, payload: ["fallback": true])
+            return
+        }
+
+        let job = MoriParallelDownloadJob(
+            requestId: requestId,
+            url: url,
+            destURL: destURL,
+            headers: headers,
+            connections: min(max(connections, 2), 4),
+            onProgress: { [weak self] bytes, total in
+                self?.emitParallelProgressJS(urlString: urlString, bytes: bytes, total: total)
+            },
+            onFinish: { [weak self] payload in
+                self?.parallelJobsLock.lock()
+                self?.activeParallelJobs.removeValue(forKey: requestId)
+                self?.parallelJobsLock.unlock()
+                self?.resolveParallelJS(requestId: requestId, payload: payload)
+            }
+        )
+
+        parallelJobsLock.lock()
+        activeParallelJobs[requestId] = job
+        parallelJobsLock.unlock()
+
+        job.start()
+    }
+
+    private func cancelParallelDownload(urlString: String) {
+        parallelJobsLock.lock()
+        let matchingJobs = activeParallelJobs.values.filter { $0.url.absoluteString == urlString }
+        parallelJobsLock.unlock()
+        for job in matchingJobs {
+            job.cancel()
+        }
+    }
+}
+
+// MARK: - Native Parallel Range Downloader (Disk-Streamed, Low RAM)
+final class MoriParallelDownloadJob: NSObject, URLSessionDownloadDelegate {
+    let requestId: String
+    let url: URL
+    private let destURL: URL
+    private let headers: [String: String]
+    private let connections: Int
+    private let onProgress: (Int64, Int64) -> Void
+    private let onFinish: ([String: Any]) -> Void
+
+    private static let minParallelSizeBytes: Int64 = 5 * 1024 * 1024 // 5 MB
+
+    private let stateQueue = DispatchQueue(label: "com.mori.parallel.download.state")
+    private var session: URLSession?
+    private var totalBytes: Int64 = 0
+    private var taskIndexMap: [Int: Int] = [:]
+    private var chunkFiles: [Int: URL] = [:]
+    private var chunkBytesWritten: [Int: Int64] = [:]
+    private var completedChunks: Int = 0
+    private var expectedChunks: Int = 0
+    private var finished: Bool = false
+    private var isCancelled: Bool = false
+    private var lastProgressEmit: TimeInterval = 0
+
+    init(
+        requestId: String,
+        url: URL,
+        destURL: URL,
+        headers: [String: String],
+        connections: Int,
+        onProgress: @escaping (Int64, Int64) -> Void,
+        onFinish: @escaping ([String: Any]) -> Void
+    ) {
+        self.requestId = requestId
+        self.url = url
+        self.destURL = destURL
+        self.headers = headers
+        self.connections = connections
+        self.onProgress = onProgress
+        self.onFinish = onFinish
+        super.init()
+    }
+
+    func start() {
+        // Step 1: Probe Range support & exact total file size using bytes=0-0
+        let probeConfig = URLSessionConfiguration.ephemeral
+        probeConfig.timeoutIntervalForRequest = 10
+        probeConfig.timeoutIntervalForResource = 15
+        let probeSession = URLSession(configuration: probeConfig)
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        applyHeaders(to: &req)
+        req.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+
+        let task = probeSession.dataTask(with: req) { [weak self] _, response, error in
+            probeSession.finishTasksAndInvalidate()
+            guard let self = self else { return }
+            self.stateQueue.async {
+                if self.finished { return }
+                if self.isCancelled {
+                    self.completeLocked(["cancelled": true])
+                    return
+                }
+                guard error == nil, let http = response as? HTTPURLResponse, http.statusCode == 206 else {
+                    self.completeLocked(["fallback": true])
+                    return
+                }
+
+                let ct = (http.allHeaderFields.first { ($0.key as? String)?.lowercased() == "content-type" }?.value as? String ?? "").lowercased()
+                if ct.contains("text/html") || ct.contains("application/json") || ct.contains("text/plain") {
+                    self.completeLocked(["fallback": true])
+                    return
+                }
+
+                let cr = http.allHeaderFields.first { ($0.key as? String)?.lowercased() == "content-range" }?.value as? String ?? ""
+                guard let slashIdx = cr.lastIndex(of: "/"),
+                      let parsedTotal = Int64(cr[cr.index(after: slashIdx)...].trimmingCharacters(in: .whitespaces)),
+                      parsedTotal >= MoriParallelDownloadJob.minParallelSizeBytes else {
+                    self.completeLocked(["fallback": true])
+                    return
+                }
+
+                self.totalBytes = parsedTotal
+                self.launchParallelTasksLocked(total: parsedTotal)
+            }
+        }
+        task.resume()
+    }
+
+    func cancel() {
+        stateQueue.async { [weak self] in
+            guard let self = self, !self.finished else { return }
+            self.isCancelled = true
+            self.session?.invalidateAndCancel()
+            self.cleanupChunksLocked()
+            self.completeLocked(["cancelled": true])
+        }
+    }
+
+    private func applyHeaders(to req: inout URLRequest) {
+        for (k, v) in headers {
+            if k.lowercased() == "range" { continue }
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+    }
+
+    private func launchParallelTasksLocked(total: Int64) {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = connections + 2
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 3600
+        let dlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        self.session = dlSession
+        self.expectedChunks = connections
+
+        let chunkSize = total / Int64(connections)
+        for idx in 0..<connections {
+            let startByte = Int64(idx) * chunkSize
+            let endByte = (idx == connections - 1) ? (total - 1) : ((Int64(idx + 1) * chunkSize) - 1)
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            applyHeaders(to: &req)
+            req.setValue("bytes=\(startByte)-\(endByte)", forHTTPHeaderField: "Range")
+
+            let task = dlSession.downloadTask(with: req)
+            taskIndexMap[task.taskIdentifier] = idx
+            chunkBytesWritten[idx] = 0
+            task.resume()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        stateQueue.async { [weak self] in
+            guard let self = self, !self.finished, !self.isCancelled else { return }
+            guard let idx = self.taskIndexMap[downloadTask.taskIdentifier] else { return }
+            self.chunkBytesWritten[idx] = totalBytesWritten
+
+            let now = Date().timeIntervalSince1970
+            if now - self.lastProgressEmit >= 0.25 {
+                self.lastProgressEmit = now
+                let sum = self.chunkBytesWritten.values.reduce(0, +)
+                self.onProgress(min(sum, self.totalBytes), self.totalBytes)
+            }
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        let statusCode = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+        // Immediately copy/move system temp file before delegate returns (iOS deletes `location` upon return)
+        let tempDir = FileManager.default.temporaryDirectory
+        let safePartURL = tempDir.appendingPathComponent("mori_chunk_\(requestId)_\(downloadTask.taskIdentifier).part")
+        var moveSucceeded = false
+        if statusCode == 206 {
+            try? FileManager.default.removeItem(at: safePartURL)
+            do {
+                try FileManager.default.moveItem(at: location, to: safePartURL)
+                moveSucceeded = true
+            } catch {
+                moveSucceeded = false
+            }
+        }
+
+        stateQueue.async { [weak self] in
+            guard let self = self, !self.finished else {
+                try? FileManager.default.removeItem(at: safePartURL)
+                return
+            }
+            if self.isCancelled {
+                try? FileManager.default.removeItem(at: safePartURL)
+                return
+            }
+            guard moveSucceeded, let idx = self.taskIndexMap[downloadTask.taskIdentifier] else {
+                try? FileManager.default.removeItem(at: safePartURL)
+                self.failToFallbackLocked()
+                return
+            }
+
+            self.chunkFiles[idx] = safePartURL
+            self.completedChunks += 1
+
+            if self.completedChunks == self.expectedChunks {
+                self.mergeChunksAndFinishLocked()
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard error != nil else { return }
+        stateQueue.async { [weak self] in
+            guard let self = self, !self.finished, !self.isCancelled else { return }
+            self.failToFallbackLocked()
+        }
+    }
+
+    private func mergeChunksAndFinishLocked() {
+        let fm = FileManager.default
+        try? fm.removeItem(at: destURL)
+        guard fm.createFile(atPath: destURL.path, contents: nil, attributes: nil),
+              let outHandle = try? FileHandle(forWritingTo: destURL) else {
+            failToFallbackLocked()
+            return
+        }
+
+        let bufferSize = 256 * 1024 // 256 KB streaming buffer (low RAM for iPhone 7 Plus)
+        var mergeOk = true
+
+        for idx in 0..<expectedChunks {
+            guard let partURL = chunkFiles[idx],
+                  let inHandle = try? FileHandle(forReadingFrom: partURL) else {
+                mergeOk = false
+                break
+            }
+            while true {
+                var reachedEOF = false
+                autoreleasepool {
+                    let chunk = inHandle.readData(ofLength: bufferSize)
+                    if chunk.isEmpty {
+                        reachedEOF = true
+                    } else {
+                        outHandle.write(chunk)
+                    }
+                }
+                if reachedEOF { break }
+            }
+            inHandle.closeFile()
+            try? fm.removeItem(at: partURL)
+            chunkFiles.removeValue(forKey: idx)
+        }
+
+        outHandle.closeFile()
+
+        if !mergeOk {
+            try? fm.removeItem(at: destURL)
+            failToFallbackLocked()
+            return
+        }
+
+        let attrs = try? fm.attributesOfItem(atPath: destURL.path)
+        let finalSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        if finalSize != totalBytes {
+            try? fm.removeItem(at: destURL)
+            failToFallbackLocked()
+            return
+        }
+
+        onProgress(totalBytes, totalBytes)
+        session?.finishTasksAndInvalidate()
+        completeLocked([
+            "success": true,
+            "path": destURL.path,
+            "bytes": totalBytes
+        ])
+    }
+
+    private func failToFallbackLocked() {
+        session?.invalidateAndCancel()
+        cleanupChunksLocked()
+        completeLocked(["fallback": true])
+    }
+
+    private func cleanupChunksLocked() {
+        let fm = FileManager.default
+        for (_, partURL) in chunkFiles {
+            try? fm.removeItem(at: partURL)
+        }
+        chunkFiles.removeAll()
+    }
+
+    private func completeLocked(_ payload: [String: Any]) {
+        guard !finished else { return }
+        finished = true
+        onFinish(payload)
     }
 }
 

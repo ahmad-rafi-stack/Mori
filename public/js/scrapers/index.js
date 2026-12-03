@@ -15,6 +15,7 @@ if (typeof window !== "undefined") {
 
 let _corePromise = null;
 let _selectedTwitterSource = null;
+let _selectedTikTokSource = null;
 
 // Short-lived bounded in-memory caches for metadata lookups (avoids double requests)
 const META_CACHE_TTL_MS = 30000;
@@ -404,21 +405,56 @@ async function fetchPixivMetadata(url, fetchImpl = scraperFetch) {
   return meta;
 }
 
-async function fetchInstagramEmbedMetadata(url, fetchImpl = scraperFetch) {
+const MOBILE_SAFARI_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1";
+const FB_CRAWLER_UA =
+  "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)";
+
+export async function fetchInstagramEmbedMetadata(
+  url,
+  fetchImpl = scraperFetch,
+) {
   if (!url || typeof url !== "string") return null;
-  const codeMatch = url.match(/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i);
+  let targetUrl = url.trim();
+  let codeMatch = targetUrl.match(/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i);
+
+  // Resolve Instagram /share/ links to obtain canonical shortcode
+  if (!codeMatch && /instagram\.com\/share\//i.test(targetUrl)) {
+    try {
+      const redir = await fetchImpl(
+        {
+          url: targetUrl,
+          method: "GET",
+          headers: { "User-Agent": MOBILE_SAFARI_UA },
+          rawResponse: true,
+        },
+        "Instagram Share Redirect",
+      );
+      const finalUrl = redir?.headers?.location || redir?.url || "";
+      if (finalUrl) {
+        targetUrl = finalUrl;
+        codeMatch = targetUrl.match(/(?:p|reel|reels|tv)\/([A-Za-z0-9_-]+)/i);
+      }
+    } catch (_) {}
+  }
+
   if (!codeMatch?.[1]) return null;
   const code = codeMatch[1];
 
   const cached = getCachedMeta(_instagramMetaCache, code);
   if (cached !== undefined) return cached;
 
-  let meta = null;
+  let author = "";
+  let rawUsername = "";
+  let title = "";
+
+  // 1. Primary: /embed/captioned/ with Mobile Safari UA (Desktop Chrome UA receives an empty JS shell)
   try {
     const res = await fetchImpl(
       {
         url: `https://www.instagram.com/p/${code}/embed/captioned/`,
         headers: {
+          "User-Agent": MOBILE_SAFARI_UA,
           Accept:
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           "Accept-Language": "en-US,en;q=0.9",
@@ -429,22 +465,22 @@ async function fetchInstagramEmbedMetadata(url, fetchImpl = scraperFetch) {
     );
     const html = typeof res?.data === "string" ? res.data : "";
     if (html) {
-      let author = "";
-      let title = "";
       const userMatch =
         html.match(/class="UsernameText"[^>]*>([^<]+)</i) ||
         html.match(/"username"\s*:\s*"([A-Za-z0-9._]+)"/);
       if (userMatch?.[1]) {
         const u = decodeHtmlBasic(userMatch[1]).trim();
         if (u && !isGenericAuthor(u)) {
-          author = u.startsWith("@") ? u : `@${u}`;
+          rawUsername = u.replace(/^@+/, "");
+          author = `@${rawUsername}`;
         }
       }
-      const capMatch = html.match(
-        /class="Caption"[^>]*>([\s\S]*?)<div class="CaptionComments"/i,
-      );
+      const capMatch =
+        html.match(
+          /class="Caption"[^>]*>([\s\S]*?)<div class="CaptionComments"/i,
+        ) || html.match(/class="Caption"[^>]*>([\s\S]*?)<\/div>/i);
       if (capMatch?.[1]) {
-        const cleaned = decodeHtmlBasic(
+        let cleaned = decodeHtmlBasic(
           capMatch[1]
             .replace(/<a[^>]*class="CaptionUsername"[^>]*>[\s\S]*?<\/a>/i, "")
             .replace(/<br\s*\/?>/gi, " ")
@@ -452,16 +488,94 @@ async function fetchInstagramEmbedMetadata(url, fetchImpl = scraperFetch) {
         )
           .replace(/\s+/g, " ")
           .trim();
+        if (
+          rawUsername &&
+          cleaned.toLowerCase().startsWith(rawUsername.toLowerCase() + " ")
+        ) {
+          cleaned = cleaned.slice(rawUsername.length).trim();
+        }
         if (cleaned && !isGenericTitle(cleaned, "instagram")) {
           title = cleaned;
         }
       }
-      if (author || title) {
-        meta = { author, title };
-      }
     }
   } catch (_) {}
 
+  // 2. Fallback: canonical /p/{code}/ with facebookexternalhit UA (exposes og:title, og:description & JSON username)
+  if (!author || !title) {
+    try {
+      const res = await fetchImpl(
+        {
+          url: `https://www.instagram.com/p/${code}/`,
+          headers: {
+            "User-Agent": FB_CRAWLER_UA,
+            Accept: "text/html,application/xhtml+xml",
+            "Accept-Language": "en-US,en;q=0.9",
+          },
+          rawResponse: true,
+        },
+        "Instagram OG Meta",
+      );
+      const html = typeof res?.data === "string" ? res.data : "";
+      if (html) {
+        const ogTitleMatch =
+          html.match(
+            /<meta[^>]+(?:property|name)=["']og:title["'][^>]+content=["']([^"']+)["']/i,
+          ) ||
+          html.match(
+            /<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']og:title["']/i,
+          );
+        const ogDescMatch =
+          html.match(
+            /<meta[^>]+(?:property|name)=["']og:description["'][^>]+content=["']([^"']+)["']/i,
+          ) ||
+          html.match(
+            /<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']og:description["']/i,
+          );
+
+        const ogTitle = ogTitleMatch?.[1]
+          ? decodeHtmlBasic(ogTitleMatch[1]).trim()
+          : "";
+        const ogDesc = ogDescMatch?.[1]
+          ? decodeHtmlBasic(ogDescMatch[1]).trim()
+          : "";
+
+        if (!author) {
+          const jsonUser = html.match(/"username"\s*:\s*"([A-Za-z0-9._]+)"/);
+          const descUser = ogDesc.match(
+            /(?:-|—)\s+([A-Za-z0-9._]+)\s+on\s+[A-Z][a-z]+\s+\d+/i,
+          );
+          const u = (jsonUser?.[1] || descUser?.[1] || "").trim();
+          if (u && !isGenericAuthor(u)) {
+            rawUsername = u.replace(/^@+/, "");
+            author = `@${rawUsername}`;
+          }
+        }
+
+        if (!title) {
+          let cap = "";
+          const fromOgTitle = ogTitle.match(
+            /on Instagram:\s*["“]([\s\S]*?)["”]?\s*$/i,
+          );
+          if (fromOgTitle?.[1]) {
+            cap = fromOgTitle[1].replace(/["”]+$/, "").trim();
+          } else {
+            const fromOgDesc = ogDesc.match(
+              /:\s*["“]([\s\S]*?)["”]?\s*\.?\s*$/,
+            );
+            if (fromOgDesc?.[1]) {
+              cap = fromOgDesc[1].replace(/["”]+$/, "").trim();
+            }
+          }
+          if (cap && !isGenericTitle(cap, "instagram")) {
+            title = cap;
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  const meta = author || title ? { author, title } : null;
   setCachedMeta(_instagramMetaCache, code, meta);
   return meta;
 }
@@ -892,11 +1006,168 @@ async function loadCoreScrapers() {
   return _corePromise;
 }
 
+export async function scrapeTikTokViaTikWM(url, fetchImpl = scraperFetch) {
+  if (!url || typeof url !== "string") return null;
+  const cleanUrl = url.trim();
+  const normUrl = (u) => {
+    if (!u || typeof u !== "string") return "";
+    const trimmed = u.trim();
+    if (!trimmed) return "";
+    if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+      return trimmed;
+    }
+    if (trimmed.startsWith("//")) return `https:${trimmed}`;
+    if (trimmed.startsWith("/")) return `https://www.tikwm.com${trimmed}`;
+    return trimmed;
+  };
+
+  try {
+    const res = await fetchImpl(
+      {
+        url: `https://www.tikwm.com/api/?hd=1&url=${encodeURIComponent(cleanUrl)}`,
+        headers: { Accept: "application/json" },
+        rawResponse: true,
+      },
+      "TikWM Scraper",
+    );
+    let data = res?.data ?? res;
+    if (typeof data === "string") {
+      try {
+        data = JSON.parse(data);
+      } catch (_) {
+        data = null;
+      }
+    }
+    if (!data || data.code !== 0 || !data.data) return null;
+    const d = data.data;
+
+    const uid = d.author?.unique_id || d.author?.nickname || "";
+    const author =
+      uid && !isGenericAuthor(uid)
+        ? String(uid).startsWith("@")
+          ? String(uid).trim()
+          : `@${String(uid).trim()}`
+        : extractAuthorFromUrl(cleanUrl, "tiktok") || "TikTok User";
+
+    const rawTitle = String(d.title || "").replace(/\s+/g, " ").trim();
+    const title =
+      rawTitle && !isGenericTitle(rawTitle, "tiktok")
+        ? rawTitle
+        : "TikTok Content";
+
+    const thumbnail = normUrl(d.cover || d.origin_cover || d.ai_dynamic_cover);
+    const downloads = [];
+
+    if (Array.isArray(d.images) && d.images.length > 0) {
+      d.images.forEach((img) => {
+        const imgUrl = normUrl(img);
+        if (imgUrl) {
+          downloads.push({
+            type: "PHOTO",
+            url: imgUrl,
+            thumbnail: imgUrl,
+            isMirror: false,
+          });
+        }
+      });
+    } else {
+      const hdUrl = normUrl(d.hdplay);
+      const sdUrl = normUrl(d.play);
+      const hdSize = Number(d.hd_size) > 0 ? Number(d.hd_size) : 0;
+      const sdSize = Number(d.size) > 0 ? Number(d.size) : 0;
+
+      if (hdUrl) {
+        downloads.push({
+          type: "1080p",
+          url: hdUrl,
+          isMirror: false,
+          ...(hdSize > 0 ? { size: hdSize } : {}),
+        });
+      }
+      if (sdUrl && sdUrl !== hdUrl) {
+        downloads.push({
+          type: "720p",
+          url: sdUrl,
+          isMirror: false,
+          ...(sdSize > 0 ? { size: sdSize } : {}),
+        });
+      }
+    }
+
+    const musicUrl = normUrl(d.music);
+    if (musicUrl) {
+      downloads.push({
+        type: "MP3",
+        url: musicUrl,
+        isMirror: false,
+      });
+    }
+
+    if (downloads.length === 0) return null;
+
+    // Seed metadata cache to avoid redundant lookups
+    setCachedMeta(_tiktokMetaCache, cleanUrl, {
+      author: !isGenericAuthor(author) ? author : "",
+      title: !isGenericTitle(title, "tiktok") ? title : "",
+    });
+
+    return {
+      status: true,
+      result: {
+        title,
+        author,
+        thumbnail,
+        downloads,
+        sourceUrl: cleanUrl,
+      },
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
 export async function scrapeTikTok(url, ...rest) {
+  const selected = _selectedTikTokSource;
+  if (selected === "tiktokio") {
+    _selectedTikTokSource = null;
+    // Server 1: Use TikWM directly (tiktokio.com/api/v1/tk/html is currently broken)
+    const tikwmRes = await scrapeTikTokViaTikWM(url);
+    if (tikwmRes?.status) {
+      return rememberScrapeResult(tikwmRes);
+    }
+    // Automatic fallback to TikDownloader if TikWM fails
+    const coreMod = await loadCoreScrapers();
+    coreMod.setTikTokSource("tikdownloader");
+    const fallbackRes = await coreMod.scrapeTikTok(url, ...rest);
+    return rememberScrapeResult(
+      await enrichScrapeAuthor(fallbackRes, url, "tiktok"),
+    );
+  }
+
+  if (selected === "tikdownloader") {
+    _selectedTikTokSource = null;
+    const coreMod = await loadCoreScrapers();
+    coreMod.setTikTokSource("tikdownloader");
+    const res = await coreMod.scrapeTikTok(url, ...rest);
+    if (res?.status) {
+      return rememberScrapeResult(await enrichScrapeAuthor(res, url, "tiktok"));
+    }
+    // Graceful fallback to TikWM if TikDownloader fails/rate-limits
+    const tikwmFallback = await scrapeTikTokViaTikWM(url);
+    if (tikwmFallback?.status) {
+      return rememberScrapeResult(tikwmFallback);
+    }
+    return res;
+  }
+
   const res = await (await loadCoreScrapers()).scrapeTikTok(url, ...rest);
   return rememberScrapeResult(await enrichScrapeAuthor(res, url, "tiktok"));
 }
-export function setTikTokSource(...args) { loadCoreScrapers().then((m) => m.setTikTokSource(...args)); }
+
+export function setTikTokSource(source, ...rest) {
+  _selectedTikTokSource = source ?? null;
+  loadCoreScrapers().then((m) => m.setTikTokSource(source, ...rest));
+}
 
 export async function scrapeYouTube(url, ...rest) {
   const res = await (await loadCoreScrapers()).scrapeYouTube(url, ...rest);
