@@ -521,13 +521,22 @@ input[type="text"]:focus {
   padding: 28px 14px 12px;
   background: linear-gradient(transparent, rgba(0, 0, 0, 0.72));
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.25s ease;
   z-index: 10;
 }
 
-.mori-player-container:hover .mori-player-controls,
-.mori-player-container.touching .mori-player-controls {
+.mori-player-container.touching .mori-player-controls,
+.mori-player-container.is-paused .mori-player-controls {
   opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .mori-player-container:hover .mori-player-controls {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 
 /* Single-row control bar */
@@ -759,10 +768,17 @@ input[type="text"]:focus {
   display: flex;
 }
 
-.mori-player-container:hover .mori-player-fs-top,
-.mori-player-container.touching .mori-player-fs-top {
+.mori-player-container.touching .mori-player-fs-top,
+.mori-player-container.is-paused .mori-player-fs-top {
   opacity: 1;
   pointer-events: auto;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .mori-player-container:hover .mori-player-fs-top {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 
 .mori-player-fs-title {

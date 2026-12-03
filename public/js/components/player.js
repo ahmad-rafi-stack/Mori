@@ -793,11 +793,44 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
     if (durDisplay) durDisplay.textContent = formatTime(video.duration);
   };
 
+  const PLAY_SVG = `<svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>`;
+  const PAUSE_SVG = `<svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>`;
+
+  let hideTimeout = null;
+
+  const hideControls = () => {
+    clearTimeout(hideTimeout);
+    hideTimeout = null;
+    playerContainer.classList.remove("touching");
+    if (!video.paused) {
+      bigPlay.classList.remove("visible");
+    }
+  };
+
+  const showControls = (autoHide = true) => {
+    if (!playerContainer.classList.contains("touching")) {
+      lastShowTime = Date.now();
+    }
+    playerContainer.classList.add("touching");
+    if (!video.paused) {
+      bigPlay.innerHTML = PAUSE_SVG;
+      bigPlay.classList.add("visible");
+    }
+    clearTimeout(hideTimeout);
+    if (autoHide && !video.paused && !isDragging) {
+      hideTimeout = setTimeout(() => {
+        hideControls();
+      }, 2500);
+    }
+  };
+
   video.onplay = () => {
     removeLoading();
+    playerContainer.classList.remove("is-paused");
     playIcon.classList.add("hidden");
     pauseIcon.classList.remove("hidden");
-    bigPlay.classList.remove("visible");
+    bigPlay.innerHTML = PAUSE_SVG;
+    hideControls();
     syncVolumeUI();
   };
 
@@ -806,9 +839,11 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
     if (video.ended && isLoop && !userPaused && !video._isStopped) {
       return;
     }
+    clearTimeout(hideTimeout);
+    playerContainer.classList.add("is-paused");
     playIcon.classList.remove("hidden");
     pauseIcon.classList.add("hidden");
-    bigPlay.innerHTML = `<svg viewBox="0 0 24 24" width="30" height="30" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>`;
+    bigPlay.innerHTML = PLAY_SVG;
     bigPlay.classList.add("visible");
     unmuteBadge.classList.add("hidden");
   };
@@ -901,6 +936,7 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
     }, 650);
   };
 
+  // YouTube-style single tap: toggle controls overlay (never interferes with double-tap seek)
   video.onclick = (e) => {
     if (e) e.stopPropagation();
     // Ignore synthetic click fired right after a double-tap seek
@@ -909,7 +945,13 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
     singleTapTimer = setTimeout(() => {
       singleTapTimer = null;
       if (Date.now() - lastSeekTimestamp < 420) return;
-      togglePlay();
+      if (video.paused) {
+        togglePlay();
+      } else if (playerContainer.classList.contains("touching")) {
+        hideControls();
+      } else {
+        showControls(true);
+      }
     }, 260);
   };
 
@@ -942,6 +984,7 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
   const startDrag = (e) => {
     isDragging = true;
     wasPausedBeforeDrag = video.paused;
+    showControls(false);
     const clientX = e.clientX ?? e.touches?.[0]?.clientX;
     if (clientX !== undefined) {
       seekToPos(clientX, false);
@@ -969,6 +1012,9 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
     if (!wasPausedBeforeDrag && video.paused) {
       video.play().catch(() => {});
     }
+    if (!video.paused) {
+      showControls(true);
+    }
   };
 
   prog.addEventListener("mousedown", startDrag);
@@ -995,7 +1041,7 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
   );
   window.addEventListener("touchend", stopDrag);
 
-  // Double Tap Seek Logic (does not pause playback; shows indicator on left/right side)
+  // Double Tap Seek Logic (never pauses playback & never pops up menu controls)
   let lastTap = 0;
   let lastTapSide = null;
   playerContainer.addEventListener(
@@ -1003,7 +1049,7 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
     (e) => {
       if (
         e.target?.closest?.(
-          ".mori-controls, .mori-progress-bar, .mori-unmute-badge, .mori-fs-close, button",
+          ".mori-player-controls, .mori-player-fs-top, .mori-player-progress, .mori-player-unmute-badge, .mori-player-fs-close, .mori-player-big-play, button",
         )
       ) {
         return;
@@ -1024,7 +1070,7 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
       lastTapSide = side;
 
       if ((tapDelay < 300 && isSameSide) || isContinuation) {
-        // Double Tap (or rapid continuation tap) Detected — cancel pending single-tap pause
+        // Double Tap (or rapid continuation tap) Detected — cancel pending single-tap & keep controls hidden
         clearTimeout(singleTapTimer);
         singleTapTimer = null;
         lastSeekTimestamp = now;
@@ -1048,26 +1094,16 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
         showSideSeekIndicator(isRight, accumulatedSeek);
 
         e.preventDefault();
-      } else {
-        showControls();
       }
     },
     { passive: false },
   );
 
-  let hideTimeout;
-  const showControls = () => {
-    if (!playerContainer.classList.contains("touching")) {
-      lastShowTime = Date.now();
+  playerContainer.onmousemove = () => {
+    if (typeof window !== "undefined" && window.matchMedia?.("(hover: hover) and (pointer: fine)")?.matches) {
+      showControls(true);
     }
-    playerContainer.classList.add("touching");
-    clearTimeout(hideTimeout);
-    hideTimeout = setTimeout(
-      () => playerContainer.classList.remove("touching"),
-      2000,
-    );
   };
-  playerContainer.onmousemove = showControls;
 
   // Return cleanup function to remove window listeners when player is destroyed
   playerContainer._cleanup = () => {
