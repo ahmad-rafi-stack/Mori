@@ -919,3 +919,40 @@ test("Stage 3: probeContentLength Range 0-0 fallback, Pixiv lightweight preview,
   }
 });
 
+test("Stage 4: m3u8->mp4 extension, clickable center bigPlay, anti-FOUC index.html, scrub preview, and iOS HLS exporter", () => {
+  // 1. resolveExtension maps .m3u8 streams to mp4
+  assert.equal(resolveExtension("video", "https://cdn.terabox.com/live/stream.m3u8?token=abc"), "mp4");
+  assert.equal(resolveExtension("Fast Stream (m3u8)", "https://cdn.terabox.com/master.m3u8"), "mp4");
+  assert.equal(resolveExtension("", "https://cdn.example.com/playlist.m3u8"), "mp4");
+
+  // 2. CSS: .mori-player-big-play.visible clickable & duplicate .play-toggle hidden for video
+  const homeCss = fs.readFileSync(path.join(root, "public/css/home.css"), "utf8");
+  assert.ok(
+    /\.mori-player-big-play\.visible\s*\{[^}]*pointer-events:\s*auto/s.test(homeCss),
+    "Expected .mori-player-big-play.visible to enable pointer-events: auto",
+  );
+  assert.ok(
+    homeCss.includes(".mori-player-container:not(.is-audio) .play-toggle"),
+    "Expected duplicate bottom play-toggle hidden on video players",
+  );
+  assert.ok(homeCss.includes(".mori-scrub-preview"), "Expected .mori-scrub-preview CSS");
+
+  // 3. Anti-FOUC in index.html: inline theme script, critical .hidden CSS, and parallel stylesheet links
+  const indexHtml = fs.readFileSync(path.join(root, "public/index.html"), "utf8");
+  assert.ok(indexHtml.includes('localStorage.getItem("mori_theme")'), "Expected inline theme init in index.html");
+  assert.ok(indexHtml.includes('href="css/variables.css"'), "Expected direct parallel css/variables.css link");
+  assert.ok(indexHtml.includes('href="css/home.css"'), "Expected direct parallel css/home.css link");
+  assert.ok(!indexHtml.includes('href="css/style.css"'), "Expected @import waterfall style.css link replaced");
+
+  // 4. Seekbar scrub preview in player.js & native iOS HLS exporter in AppDelegate.swift
+  const playerJs = fs.readFileSync(path.join(root, "public/js/components/player.js"), "utf8");
+  assert.ok(playerJs.includes("mori-scrub-preview"), "Expected scrubPreview in player.js");
+  assert.ok(playerJs.includes("ensureLocalScrubThumb"), "Expected local Gallery mini thumbnail scrub in player.js");
+
+  const swiftSrc = fs.readFileSync(path.join(root, "ios/App/App/AppDelegate.swift"), "utf8");
+  assert.ok(swiftSrc.includes("import AVFoundation"), "Expected AVFoundation import in AppDelegate.swift");
+  assert.ok(swiftSrc.includes("class MoriHlsDownloadJob"), "Expected MoriHlsDownloadJob in AppDelegate.swift");
+  assert.ok(swiftSrc.includes("downloadHlsToMp4"), "Expected downloadHlsToMp4 bridge in AppDelegate.swift");
+});
+
+

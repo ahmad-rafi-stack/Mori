@@ -2,6 +2,7 @@ import UIKit
 import WebKit
 import Capacitor
 import Photos
+import AVFoundation
 
 @UIApplicationMain
 class AppDelegate: UIResponder, UIApplicationDelegate {
@@ -38,6 +39,7 @@ final class MoriBridgeManager: NSObject, WKScriptMessageHandler {
     private weak var bridgeViewController: CAPBridgeViewController?
     private var hasAttached = false
     private var activeParallelJobs: [String: MoriParallelDownloadJob] = [:]
+    private var activeHlsJobs: [String: MoriHlsDownloadJob] = [:]
     private let parallelJobsLock = NSLock()
 
     func attach(to vc: CAPBridgeViewController) {
@@ -105,6 +107,29 @@ final class MoriBridgeManager: NSObject, WKScriptMessageHandler {
                     window.webkit.messageHandlers.moriNativeBridge.postMessage({ action: 'cancelParallelDownload', url: String(url || '') });
                 }
             };
+            window.MoriMainBridge.downloadHlsToMp4 = function(opts) {
+                return new Promise(function(resolve) {
+                    if (!opts || !opts.url || !window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.moriNativeBridge) {
+                        resolve({ success: false, error: 'Native bridge unavailable' });
+                        return;
+                    }
+                    var reqId = 'hls_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+                    window.__moriParallelCallbacks[reqId] = resolve;
+                    window.webkit.messageHandlers.moriNativeBridge.postMessage({
+                        action: 'downloadHlsToMp4',
+                        requestId: reqId,
+                        url: String(opts.url || ''),
+                        path: String(opts.path || ''),
+                        directory: String(opts.directory || 'DOCUMENTS'),
+                        headers: opts.headers || {}
+                    });
+                });
+            };
+            window.MoriMainBridge.cancelHlsDownload = function(url) {
+                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.moriNativeBridge) {
+                    window.webkit.messageHandlers.moriNativeBridge.postMessage({ action: 'cancelHlsDownload', url: String(url || '') });
+                }
+            };
         })();
         """
         let userScript = WKUserScript(source: bridgeScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
@@ -142,6 +167,25 @@ final class MoriBridgeManager: NSObject, WKScriptMessageHandler {
             )
         } else if action == "cancelParallelDownload", let urlString = dict["url"] as? String {
             cancelParallelDownload(urlString: urlString)
+        } else if action == "downloadHlsToMp4",
+                  let requestId = dict["requestId"] as? String,
+                  let urlString = dict["url"] as? String,
+                  let relPath = dict["path"] as? String {
+            let directory = (dict["directory"] as? String) ?? "DOCUMENTS"
+            let rawHeaders = (dict["headers"] as? [String: Any]) ?? [:]
+            var headers: [String: String] = [:]
+            for (k, v) in rawHeaders {
+                headers[k] = String(describing: v)
+            }
+            startHlsDownload(
+                requestId: requestId,
+                urlString: urlString,
+                relPath: relPath,
+                directory: directory,
+                headers: headers
+            )
+        } else if action == "cancelHlsDownload", let urlString = dict["url"] as? String {
+            cancelHlsDownload(urlString: urlString)
         }
     }
 
@@ -346,6 +390,224 @@ final class MoriBridgeManager: NSObject, WKScriptMessageHandler {
         for job in matchingJobs {
             job.cancel()
         }
+    }
+
+    private func startHlsDownload(
+        requestId: String,
+        urlString: String,
+        relPath: String,
+        directory: String,
+        headers: [String: String]
+    ) {
+        guard let url = URL(string: urlString),
+              let destURL = resolveDestinationURL(relPath: relPath, directory: directory) else {
+            resolveParallelJS(requestId: requestId, payload: ["success": false, "error": "Invalid HLS URL or destination path"])
+            return
+        }
+
+        let job = MoriHlsDownloadJob(
+            requestId: requestId,
+            url: url,
+            destURL: destURL,
+            headers: headers,
+            onProgress: { [weak self] bytes, total in
+                self?.emitParallelProgressJS(urlString: urlString, bytes: bytes, total: total)
+            },
+            onFinish: { [weak self] payload in
+                self?.parallelJobsLock.lock()
+                self?.activeHlsJobs.removeValue(forKey: requestId)
+                self?.parallelJobsLock.unlock()
+                self?.resolveParallelJS(requestId: requestId, payload: payload)
+            }
+        )
+
+        parallelJobsLock.lock()
+        activeHlsJobs[requestId] = job
+        parallelJobsLock.unlock()
+
+        job.start()
+    }
+
+    private func cancelHlsDownload(urlString: String) {
+        parallelJobsLock.lock()
+        let matchingJobs = activeHlsJobs.values.filter { $0.url.absoluteString == urlString }
+        parallelJobsLock.unlock()
+        for job in matchingJobs {
+            job.cancel()
+        }
+    }
+}
+
+// MARK: - Native HLS (.m3u8) to MP4 Exporter (AVFoundation Hardware-Accelerated)
+final class MoriHlsDownloadJob {
+    let requestId: String
+    let url: URL
+    private let destURL: URL
+    private let headers: [String: String]
+    private let onProgress: (Int64, Int64) -> Void
+    private let onFinish: ([String: Any]) -> Void
+
+    private let stateQueue = DispatchQueue(label: "com.mori.hls.download.state")
+    private var exportSession: AVAssetExportSession?
+    private var progressTimer: DispatchSourceTimer?
+    private var tempExportURL: URL?
+    private var finished: Bool = false
+    private var isCancelled: Bool = false
+
+    init(
+        requestId: String,
+        url: URL,
+        destURL: URL,
+        headers: [String: String],
+        onProgress: @escaping (Int64, Int64) -> Void,
+        onFinish: @escaping ([String: Any]) -> Void
+    ) {
+        self.requestId = requestId
+        self.url = url
+        self.destURL = destURL
+        self.headers = headers
+        self.onProgress = onProgress
+        self.onFinish = onFinish
+    }
+
+    func start() {
+        var options: [String: Any] = [:]
+        if !headers.isEmpty {
+            options["AVURLAssetHTTPHeaderFieldsKey"] = headers
+        }
+        let asset = AVURLAsset(url: url, options: options)
+        let keys = ["playable", "tracks"]
+
+        asset.loadValuesAsynchronously(forKeys: keys) { [weak self] in
+            guard let self = self else { return }
+            self.stateQueue.async {
+                if self.finished { return }
+                if self.isCancelled {
+                    self.completeLocked(["cancelled": true])
+                    return
+                }
+
+                var loadErr: NSError?
+                let tracksStatus = asset.statusOfValue(forKey: "tracks", error: &loadErr)
+                if tracksStatus == .failed {
+                    self.completeLocked([
+                        "success": false,
+                        "error": loadErr?.localizedDescription ?? "Failed to load HLS stream"
+                    ])
+                    return
+                }
+
+                let compatible = AVAssetExportSession.exportPresets(compatibleWith: asset)
+                let chosenPreset: String
+                if compatible.contains(AVAssetExportPresetPassthrough) {
+                    chosenPreset = AVAssetExportPresetPassthrough
+                } else if compatible.contains(AVAssetExportPresetHighestQuality) {
+                    chosenPreset = AVAssetExportPresetHighestQuality
+                } else if compatible.contains(AVAssetExportPreset1280x720) {
+                    chosenPreset = AVAssetExportPreset1280x720
+                } else {
+                    chosenPreset = AVAssetExportPresetHighestQuality
+                }
+
+                guard let session = AVAssetExportSession(asset: asset, presetName: chosenPreset) else {
+                    self.completeLocked(["success": false, "error": "Could not initialize AVAssetExportSession"])
+                    return
+                }
+
+                // AVAssetExportSession requires a .mp4 output extension; move to destURL (.tmp) upon completion
+                let exportURL = self.destURL.deletingLastPathComponent()
+                    .appendingPathComponent("mori_hls_\(self.requestId).mp4")
+                try? FileManager.default.removeItem(at: exportURL)
+                self.tempExportURL = exportURL
+
+                session.outputURL = exportURL
+                session.outputFileType = session.supportedFileTypes.contains(.mp4) ? .mp4 : (session.supportedFileTypes.first ?? .mp4)
+                session.shouldOptimizeForNetworkUse = true
+                self.exportSession = session
+
+                let timer = DispatchSource.makeTimerSource(queue: self.stateQueue)
+                timer.schedule(deadline: .now() + 0.3, repeating: 0.3)
+                timer.setEventHandler { [weak self, weak session] in
+                    guard let self = self, let s = session, !self.finished, !self.isCancelled else { return }
+                    let pct = Int64(max(0, min(999, Int(s.progress * 1000.0))))
+                    self.onProgress(pct, 1000)
+                }
+                self.progressTimer = timer
+                timer.resume()
+
+                session.exportAsynchronously { [weak self, weak session] in
+                    guard let self = self else { return }
+                    self.stateQueue.async {
+                        self.stopTimerLocked()
+                        if self.finished { return }
+                        let fm = FileManager.default
+                        guard let s = session else {
+                            self.cleanupTempLocked()
+                            self.completeLocked(["success": false, "error": "Export session released"])
+                            return
+                        }
+
+                        switch s.status {
+                        case .completed:
+                            do {
+                                try? fm.removeItem(at: self.destURL)
+                                try fm.moveItem(at: exportURL, to: self.destURL)
+                                let attrs = try? fm.attributesOfItem(atPath: self.destURL.path)
+                                let finalSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                                self.onProgress(1000, 1000)
+                                self.completeLocked([
+                                    "success": true,
+                                    "path": self.destURL.path,
+                                    "bytes": finalSize
+                                ])
+                            } catch {
+                                self.cleanupTempLocked()
+                                self.completeLocked(["success": false, "error": error.localizedDescription])
+                            }
+                        case .cancelled:
+                            self.cleanupTempLocked()
+                            self.completeLocked(["cancelled": true])
+                        default:
+                            self.cleanupTempLocked()
+                            self.completeLocked([
+                                "success": false,
+                                "error": s.error?.localizedDescription ?? "HLS export failed"
+                            ])
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func cancel() {
+        stateQueue.async { [weak self] in
+            guard let self = self, !self.finished else { return }
+            self.isCancelled = true
+            self.stopTimerLocked()
+            self.exportSession?.cancelExport()
+            self.cleanupTempLocked()
+            self.completeLocked(["cancelled": true])
+        }
+    }
+
+    private func stopTimerLocked() {
+        progressTimer?.cancel()
+        progressTimer = nil
+    }
+
+    private func cleanupTempLocked() {
+        if let tempURL = tempExportURL {
+            try? FileManager.default.removeItem(at: tempURL)
+            tempExportURL = nil
+        }
+    }
+
+    private func completeLocked(_ payload: [String: Any]) {
+        guard !finished else { return }
+        finished = true
+        stopTimerLocked()
+        onFinish(payload)
     }
 }
 

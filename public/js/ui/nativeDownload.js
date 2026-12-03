@@ -222,6 +222,7 @@ export async function startNativeDownload(
       itemCancelled = true;
       try {
         window.MoriMainBridge?.cancelParallelDownload?.(progressUrl);
+        window.MoriMainBridge?.cancelHlsDownload?.(progressUrl);
       } catch (_) {}
     },
   });

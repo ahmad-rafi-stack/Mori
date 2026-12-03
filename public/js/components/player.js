@@ -875,14 +875,18 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
     }
   });
 
-  bigPlay.onclick = togglePlay;
-  playBtn.onclick = togglePlay;
-
   let singleTapTimer = null;
   let lastSeekTimestamp = 0;
   let seekHideTimer = null;
   let accumulatedSeek = 0;
   let activeSeekSide = null;
+
+  bigPlay.onclick = (e) => {
+    clearTimeout(singleTapTimer);
+    singleTapTimer = null;
+    togglePlay(e);
+  };
+  playBtn.onclick = togglePlay;
 
   const createSideSeekIndicator = (side) => {
     const el = document.createElement("div");
@@ -962,8 +966,38 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
     playerContainer.style.aspectRatio = "auto";
   };
 
+  // Seekbar Scrub Preview (time bubble for all videos + floating mini thumbnail for local Gallery videos)
+  const scrubPreview = document.createElement("div");
+  scrubPreview.className = "mori-scrub-preview";
+  const scrubThumbWrap = document.createElement("div");
+  scrubThumbWrap.className = "mori-scrub-thumb-wrap";
+  const scrubTimeEl = document.createElement("div");
+  scrubTimeEl.className = "mori-scrub-time";
+  scrubTimeEl.textContent = "0:00";
+  scrubPreview.appendChild(scrubThumbWrap);
+  scrubPreview.appendChild(scrubTimeEl);
+  prog.appendChild(scrubPreview);
 
+  let scrubThumbVideo = null;
+  let lastLiveScrubAt = 0;
 
+  const ensureLocalScrubThumb = () => {
+    if (!isLocal || isAudioOnly) return null;
+    if (!scrubThumbVideo && video.src) {
+      const sv = document.createElement("video");
+      sv.className = "mori-scrub-thumb-video";
+      sv.muted = true;
+      sv.playsInline = true;
+      sv.setAttribute("playsinline", "true");
+      sv.setAttribute("webkit-playsinline", "true");
+      sv.preload = "metadata";
+      sv.src = video.src;
+      scrubThumbWrap.appendChild(sv);
+      scrubThumbWrap.classList.add("has-thumb");
+      scrubThumbVideo = sv;
+    }
+    return scrubThumbVideo;
+  };
 
   let dragTargetTime = 0;
   let wasPausedBeforeDrag = false;
@@ -975,9 +1009,37 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
     pos = Math.max(0, Math.min(1, pos));
     dragTargetTime = pos * (video.duration || 0);
     progInner.style.width = `${pos * 100}%`;
-    if (curDisplay) curDisplay.textContent = formatTime(dragTargetTime);
+    const formatted = formatTime(dragTargetTime);
+    if (curDisplay) curDisplay.textContent = formatted;
+
+    // Position scrub preview bubble clamped within the seekbar width
+    scrubTimeEl.textContent = formatted;
+    const halfWidth = isLocal && !isAudioOnly ? 62 : 26;
+    const rawPx = pos * rect.width;
+    const clampedPx = Math.max(
+      halfWidth,
+      Math.min(Math.max(halfWidth, rect.width - halfWidth), rawPx),
+    );
+    scrubPreview.style.left = `${clampedPx}px`;
+    scrubPreview.classList.add("visible");
+
+    const now = Date.now();
     if (commit) {
       video.currentTime = dragTargetTime;
+    } else if (isLocal && !isAudioOnly) {
+      const sv = ensureLocalScrubThumb();
+      if (sv && now - lastLiveScrubAt >= 80) {
+        lastLiveScrubAt = now;
+        try {
+          sv.currentTime = dragTargetTime;
+        } catch (_) {}
+      }
+    } else if (!isAudioOnly && now - lastLiveScrubAt >= 150) {
+      // Live scrub main video frame for online videos (throttled to avoid buffering spikes)
+      lastLiveScrubAt = now;
+      try {
+        video.currentTime = dragTargetTime;
+      } catch (_) {}
     }
   };
 
@@ -1003,9 +1065,11 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
   const stopDrag = (e) => {
     if (!isDragging) return;
     isDragging = false;
+    scrubPreview.classList.remove("visible");
     const clientX = e?.clientX ?? e?.changedTouches?.[0]?.clientX;
     if (clientX !== undefined) {
       seekToPos(clientX, true);
+      scrubPreview.classList.remove("visible");
     } else {
       video.currentTime = dragTargetTime;
     }
@@ -1110,6 +1174,14 @@ export function createVideoPlayer(dl, index, resultThumbnail) {
     clearTimeout(singleTapTimer);
     clearTimeout(seekHideTimer);
     clearTimeout(hideTimeout);
+    if (scrubThumbVideo) {
+      try {
+        scrubThumbVideo.pause();
+        scrubThumbVideo.removeAttribute("src");
+        scrubThumbVideo.load();
+      } catch (_) {}
+      scrubThumbVideo = null;
+    }
     if (playerContainer.classList.contains("mori-fullscreen")) {
       exitCustomFullscreen();
     }

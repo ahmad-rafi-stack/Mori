@@ -630,6 +630,64 @@ input[type="text"]:focus {
 .mori-player-big-play.visible {
   opacity: 1;
   transform: scale(1);
+  pointer-events: auto;
+}
+
+.mori-player-container:not(.is-audio) .play-toggle {
+  display: none;
+}
+
+/* YouTube-style seekbar scrub preview (time bubble + optional local mini thumbnail) */
+.mori-scrub-preview {
+  position: absolute;
+  bottom: 24px;
+  left: 0;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+  z-index: 30;
+}
+
+.mori-scrub-preview.visible {
+  opacity: 1;
+}
+
+.mori-scrub-thumb-wrap {
+  width: 120px;
+  height: 68px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #000;
+  border: 1.5px solid rgba(255, 255, 255, 0.85);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.55);
+  display: none;
+}
+
+.mori-scrub-thumb-wrap.has-thumb {
+  display: block;
+}
+
+.mori-scrub-thumb-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.mori-scrub-time {
+  background: rgba(0, 0, 0, 0.78);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 6px;
+  white-space: nowrap;
+  letter-spacing: 0.3px;
 }
 
 .mori-player-unmute-badge {

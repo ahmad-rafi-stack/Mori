@@ -36,8 +36,10 @@ export function resolveExtension(type, url) {
     ext = "jpg";
   else if (
     /\.mp4(\?|$)/i.test(urlLower) ||
+    /\.m3u8(\?|$)/i.test(urlLower) ||
     typeStr.includes("video") ||
     typeStr.includes("mp4") ||
+    typeStr.includes("m3u8") ||
     /\d+p/i.test(typeStr)
   )
     ext = "mp4";
@@ -46,9 +48,19 @@ export function resolveExtension(type, url) {
   if (knownExt) {
     const c = knownExt[1].toLowerCase();
     if (
-      !["html", "htm", "php", "asp", "aspx", "jsp", "com", "net", "org"].includes(
-        c,
-      )
+      ![
+        "html",
+        "htm",
+        "php",
+        "asp",
+        "aspx",
+        "jsp",
+        "com",
+        "net",
+        "org",
+        "m3u8",
+        "mpd",
+      ].includes(c)
     ) {
       ext = c;
     }

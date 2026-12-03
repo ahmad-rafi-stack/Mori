@@ -273,15 +273,36 @@ export async function saveToStorage({
           if (isBypassSsl) dlOpts.disableSSLValidation = true;
           if (isForceIpv4) dlOpts.ipv4Only = true;
 
-          // On iOS native, try 4-connection parallel Range download for large files (>5MB)
-          // Automatically falls back to Filesystem.downloadFile if unsupported or <5MB
+          // On iOS native, export HLS (.m3u8) streams directly to a full .mp4 via AVFoundation
+          // or try 4-connection parallel Range download for large regular files (>5MB)
           let tempSaved = null;
+          const isHlsUrl = actualDownloadUrl.toLowerCase().includes(".m3u8");
           if (
+            isHlsUrl &&
+            typeof window !== "undefined" &&
+            typeof window.MoriMainBridge?.downloadHlsToMp4 === "function"
+          ) {
+            const hlsRes = await window.MoriMainBridge.downloadHlsToMp4({
+              url: actualDownloadUrl,
+              path: fullPath + "/" + tempFileName,
+              directory: dir,
+              headers: downloadHeaders,
+            });
+            if (hlsRes?.cancelled || checkCancelled()) {
+              await cleanupTempFiles(fullPath, tempFileName, directoriesToTry);
+              return { savedFile: null, successfulDir, cancelled: true };
+            }
+            if (hlsRes?.success) {
+              tempSaved = { path: fullPath + "/" + tempFileName };
+            } else {
+              throw new Error(hlsRes?.error || "HLS MP4 export failed");
+            }
+          } else if (
             attempts === 1 &&
+            !isHlsUrl &&
             typeof window !== "undefined" &&
             typeof window.MoriMainBridge?.downloadFileParallel === "function" &&
-            actualDownloadUrl.startsWith("http") &&
-            !actualDownloadUrl.toLowerCase().includes(".m3u8")
+            actualDownloadUrl.startsWith("http")
           ) {
             try {
               const pRes = await window.MoriMainBridge.downloadFileParallel({
