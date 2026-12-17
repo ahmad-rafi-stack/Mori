@@ -647,5 +647,6 @@ export default {
   "share-platform-guangya": "Guangya",
   "share-platform-ilanzou": "iLanzou",
   "share-platform-lanzou": "Lanzou",
-  "share-platform-aliyun": "Aliyun Drive"
+  "share-platform-aliyun": "Aliyun Drive",
+  "aria-rename-title": "Renombrar título"
 };
